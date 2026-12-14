@@ -12,7 +12,9 @@
 
 #include <atomic>
 #include <cstring>
+#include <ctime>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "identity.h"
@@ -602,9 +604,20 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_grab_pgo_data:
       *out = Sys::fail(d::ENOTSUP_);
       return true;
-    case B_thread_selfusage:
-      *out = Sys::ok(0);
+    case B_thread_selfusage: {
+      // Calling thread's CPU time in Mach timebase ticks. Darwin's
+      // clock_gettime(CLOCK_THREAD_CPUTIME_ID) treats 0 as an error (-1), which
+      // trips WTF::CPUTime::forCurrentThread()'s RELEASE_ASSERT in WebKit.
+      struct timespec ts {};
+      uint64_t ticks = 0;
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        ticks = static_cast<uint64_t>(ts.tv_sec) * commpage::kFrequency +
+                static_cast<uint64_t>(ts.tv_nsec) * commpage::kTimebaseDenom /
+                    commpage::kTimebaseNumer;
+      }
+      *out = Sys::ok(ticks ? ticks : 1);
       return true;
+    }
     case B_thread_selfcounts:
       if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
       *out = Sys::ok();

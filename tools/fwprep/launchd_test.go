@@ -698,6 +698,69 @@ func TestControlWidgetIntentDaemons(t *testing.T) {
 	}
 }
 
+// bookassetd is not disabled: Apple Books imports and opens local EPUB/PDF files through
+// its Mach service, and an old root that had it disabled gets it back on demand.
+func TestBookassetdReenabled(t *testing.T) {
+	const label = "com.apple.bookassetd"
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			t.Fatalf("%s is in launchdDisabledLabels", label)
+		}
+	}
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{label: true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, off := disabled[label]; off {
+		t.Errorf("%s still disabled on a root that had it so", label)
+	}
+
+	const key = "/System/Library/LaunchDaemons/com.apple.bookassetd.plist"
+	doc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			key: map[string]any{
+				"Label":        label,
+				"RunAtLoad":    true,
+				"KeepAlive":    true,
+				"LaunchEvents": map[string]any{"x": true},
+				"MachServices": map[string]any{"com.apple.bookassetd": true},
+			},
+		},
+	}
+	pruneLaunchdDoc(doc)
+	lds := doc["LaunchDaemons"].(map[string]any)
+	job, ok := lds[key].(map[string]any)
+	if !ok {
+		t.Fatalf("%s was removed from launchd.plist", label)
+	}
+	if _, ok := job["MachServices"]; !ok {
+		t.Errorf("%s lost MachServices after prune", label)
+	}
+	for _, eager := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, present := job[eager]; present {
+			t.Errorf("%s kept eager key %s after prune", label, eager)
+		}
+	}
+}
+
 func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	root := t.TempDir()
 	// Seed minimal SSV layout: templates, launchd.plist, and 3 sample LaunchAgents (core, disabled, non-core).

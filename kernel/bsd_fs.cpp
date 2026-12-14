@@ -328,42 +328,35 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
-// Lock-free-across-fork (fsid, inode) -> guest path cache populated by getattrlist so
-// fsgetpath / fsgetpath_ext can resolve in-process NSURL bookmarks back to real paths.
-constexpr size_t kInoCacheSize = 512;
+// Shared (fsid, inode) -> guest path cache in shm, populated by getattrlist and
+// directory listings so fsgetpath / openbyid_np can resolve NSURL bookmarks and
+// cross-process file-reference URLs (e.g. Files/FileProvider -> Books) back to paths.
+constexpr size_t kInoCacheSize = 2048;
+constexpr size_t kInoCacheStripes = 64;
 struct InoPath {
-  uint64_t key = 0;
-  char path[256]{};
+  uint64_t ino = 0;
+  int32_t fsid = 0;
+  char path[512]{};
+  bool matches(int32_t f, uint64_t i) const { return ino == i && fsid == f; }
 };
 // A listing can fill every slot. Keep its hints apart from paths learned
-// for individual objects, but publish both under the same sequence so a
+// for individual objects, and update both under the stripe lock so a
 // renamed object cannot leave an obsolete hint behind.
 struct InoCacheSlot {
-  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
   InoPath object, listed;
 };
-InoCacheSlot g_ino_cache[kInoCacheSize];
+struct InoCacheStripe {
+  shm::Lock lock;
+  uint8_t pad[60];
+};
+struct InoCache {
+  InoCacheStripe stripes[kInoCacheStripes];
+  InoCacheSlot slots[kInoCacheSize];
+};
+InoCache* g_ino_cache = nullptr;
 
-uint64_t ino_key(int32_t fsid, uint64_t ino) {
-  return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
-}
-
-void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false) {
-  if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
-  size_t len = strlen(guest_path);
-  if (len >= sizeof(InoPath::path)) return;
-  uint64_t k = ino_key(fsid, ino);
-  InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
-  uint32_t v = s.seq.load(std::memory_order_relaxed);
-  if (v & 1) return;  // another thread is writing this slot
-  if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
-  auto remember = [&](InoPath& entry) {
-    entry.key = k;
-    memcpy(entry.path, guest_path, len + 1);
-  };
-  if (!listed || s.object.key == k) remember(s.object);
-  if (listed || s.listed.key == k) remember(s.listed);
-  s.seq.store(v + 2, std::memory_order_release);
+size_t ino_slot(int32_t fsid, uint64_t ino) {
+  return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kInoCacheSize);
 }
 
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
@@ -811,6 +804,26 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 
 }  // namespace
 
+void init_ino_cache() {
+  if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
+}
+
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed) {
+  if (!g_ino_cache || !guest_path || guest_path[0] != '/' || ino <= 2) return;
+  size_t len = strlen(guest_path);
+  if (len >= sizeof(InoPath::path)) return;
+  size_t slot = ino_slot(fsid, ino);
+  shm::Hold h(g_ino_cache->stripes[slot % kInoCacheStripes].lock);
+  InoCacheSlot& s = g_ino_cache->slots[slot];
+  auto remember = [&](InoPath& entry) {
+    entry.ino = ino;
+    entry.fsid = fsid;
+    memcpy(entry.path, guest_path, len + 1);
+  };
+  if (!listed || s.object.matches(fsid, ino)) remember(s.object);
+  if (listed || s.listed.matches(fsid, ino)) remember(s.listed);
+}
+
 // The cache above, for the calls that learn of a file without asking for its attributes:
 // a directory read returns the inodes of a whole folder, and openbyid_np is what asks for
 // one of them by number afterwards (Foundation replaces a file in place that way, and the
@@ -827,7 +840,8 @@ const char* mount_point(int32_t fsid);
 
 namespace {
 bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
-                   char* out, size_t cap, int depth, int* budget) {
+                   char* out, size_t cap, int depth, int* budget,
+                   const char* const* skip_roots, size_t n_skip) {
   if (depth > 8 || *budget <= 0) return false;
   // One volume's tree only: an object number names a file within the volume it was given for,
   // and the same number names another file on another volume. A mount met below a root is
@@ -848,17 +862,26 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       continue;
     struct stat st;
     if (lstat(h, &st) != 0) continue;
-    if (static_cast<uint64_t>(st.st_ino) == ino) {
-      // A single miss can visit 4096 entries and evict the entire 512-slot
-      // cache, including the rest of a bookmark's path. Keep only the hit.
+    if (static_cast<uint64_t>(st.st_ino) == ino && volume_dev(h) == fsid) {
+      // A single miss can visit thousands of entries and evict cached paths,
+      // including the rest of a bookmark's path. Keep only the hit.
       record_inode_path(fsid, st.st_ino, g);
-      snprintf(out, cap, "%s", g);
-      found = true;
+      int n = snprintf(out, cap, "%s", g);
+      found = n > 0 && static_cast<size_t>(n) < cap;
       break;
     }
-    if (S_ISDIR(st.st_mode) && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget)) {
-      found = true;
-      break;
+    if (S_ISDIR(st.st_mode)) {
+      bool skipped = false;
+      for (size_t i = 0; i < n_skip; ++i) {
+        if (strcmp(g, skip_roots[i]) == 0) {
+          skipped = true;
+          break;
+        }
+      }
+      if (!skipped && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget, skip_roots, n_skip)) {
+        found = true;
+        break;
+      }
     }
   }
   closedir(d);
@@ -873,17 +896,33 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   // here names nothing to search - and cannot be one a caller was given, since every call that
   // answers with an fsid (stat's st_dev, getattrlist's ATTR_CMN_FSID, statfs's f_fsid) answers
   // with one of the mounts below.
-  if (ino <= 2) return false;
+  if (!out || cap == 0 || ino <= 2) return false;
   if (!mount_point(fsid)) return false;
-  // The places a caller's own files are: an app's containers, the user's folder. (Not
-  // /System, whose files no one replaces.)
-  static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",
-                                       "/private/var/db", "/private/var/tmp", "/private/tmp"};
-  int budget = 4096;  // entries looked at, so that a miss is not a stall
-  for (const char* r : kRoots) {
+  // Prioritize app group and app data containers before /private/var/mobile so a fallback
+  // walk does not exhaust its budget in Library/Media before reaching an app's container.
+  // (Not /System, whose files no one replaces.)
+  static const char* const kRoots[] = {
+      "/private/var/mobile/Containers/Shared/AppGroup",
+      "/private/var/mobile/Containers/Data/Application",
+      "/private/var/mobile",
+      "/private/var/containers",
+      "/private/var/db",
+      "/private/var/tmp",
+      "/private/tmp",
+  };
+  constexpr size_t kNumRoots = sizeof kRoots / sizeof kRoots[0];
+  int budget = 8192;  // entries looked at, so that a miss is not a stall
+  for (size_t i = 0; i < kNumRoots; ++i) {
+    const char* r = kRoots[i];
     char h[path::kMax];
     if (path::resolve(r, true, h) != 0) continue;
-    if (find_inode_at(h, r, fsid, ino, out, cap, 0, &budget)) return true;
+    struct stat st;
+    if (lstat(h, &st) == 0 && volume_dev(h) == fsid && static_cast<uint64_t>(st.st_ino) == ino) {
+      record_inode_path(fsid, st.st_ino, r);
+      int n = snprintf(out, cap, "%s", r);
+      return n > 0 && static_cast<size_t>(n) < cap;
+    }
+    if (find_inode_at(h, r, fsid, ino, out, cap, 0, &budget, kRoots, i)) return true;
     if (budget <= 0) break;
   }
   return false;
@@ -900,20 +939,15 @@ const char* mount_point(int32_t fsid) {
 }
 
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
-  if (ino <= 2) return false;
-  uint64_t k = ino_key(fsid, ino);
-  const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
-  uint32_t v1 = s.seq.load(std::memory_order_acquire);
-  if (v1 & 1) return false;
-  const InoPath& entry = s.object.key == k ? s.object : s.listed;
-  if (entry.key != k) return false;
-  char tmp[sizeof(InoPath::path)];
-  memcpy(tmp, entry.path, sizeof tmp);
-  std::atomic_thread_fence(std::memory_order_acquire);
-  if (s.seq.load(std::memory_order_relaxed) != v1) return false;
-  size_t len = strnlen(tmp, sizeof tmp - 1);
+  if (!g_ino_cache || !out || cap == 0 || ino <= 2) return false;
+  size_t slot = ino_slot(fsid, ino);
+  shm::Hold h(g_ino_cache->stripes[slot % kInoCacheStripes].lock);
+  const InoCacheSlot& s = g_ino_cache->slots[slot];
+  const InoPath& entry = s.object.matches(fsid, ino) ? s.object : s.listed;
+  if (!entry.matches(fsid, ino)) return false;
+  size_t len = strnlen(entry.path, sizeof entry.path - 1);
   if (len == 0 || len + 1 > cap) return false;
-  memcpy(out, tmp, len + 1);
+  memcpy(out, entry.path, len + 1);
   return true;
 }
 

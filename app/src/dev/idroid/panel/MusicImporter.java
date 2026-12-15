@@ -340,9 +340,12 @@ final class MusicImporter {
 
                 updateStagedDatabase(stagedDb, tracks);
 
-                // Re-quiesce this guest's daemons and verify no intervening edits occurred
-                // before swapping the staged DB into place.
+                // Re-quiesce this guest's daemons and verify both lock ownership and
+                // snapshot integrity before swapping the staged DB into place.
                 stopMediaDaemons(home, liveDb);
+                if (!ownsLibraryLock(new File(dbDir, LOCK_DIR_NAME), runToken)) {
+                    throw new IOException("lost library import lock before database commit");
+                }
                 DbSnapshot preSwap = DbSnapshot.capture(liveDb, liveWal);
                 if (!before.equals(preSwap)) {
                     Log.i(TAG, "music import: live DB changed during update (attempt "
@@ -1172,7 +1175,8 @@ final class MusicImporter {
         if (parts.length >= 5 && "cli".equals(parts[0])) {
             try {
                 long ts = Long.parseLong(parts[3]);
-                return (System.currentTimeMillis() / 1000L) - ts > CLI_LOCK_STALE_SECONDS;
+                long leaseSec = Math.max(ts, ownerFile.lastModified() / 1000L);
+                return (System.currentTimeMillis() / 1000L) - leaseSec > CLI_LOCK_STALE_SECONDS;
             } catch (NumberFormatException e) {
                 return false;
             }
@@ -1180,9 +1184,12 @@ final class MusicImporter {
         return false;
     }
 
+    private static boolean ownsLibraryLock(File lockDir, String token) {
+        return readFirstLine(new File(lockDir, "owner")).endsWith(":" + token);
+    }
+
     private static void releaseLibraryLock(File lockDir, String token) {
-        String owner = readFirstLine(new File(lockDir, "owner"));
-        if (owner.endsWith(":" + token)) {
+        if (ownsLibraryLock(lockDir, token)) {
             FirmwareInstall.deleteTree(lockDir);
         }
     }

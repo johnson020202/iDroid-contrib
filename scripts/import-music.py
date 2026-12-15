@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unicodedata
 import uuid
@@ -47,8 +48,12 @@ SECTION_SYMBOL = 27
 MAX_DB_COMMIT_ATTEMPTS = 3
 LOCK_DIR_NAME = ".idroid-music-import.lock"
 CLI_LOCK_STALE_SECONDS = 1800
+LOCK_LEASE_REFRESH_SECONDS = 60
+MOVE_MARKER = "IDROID_DB_MOVED=1"
 COMMIT_MARKER = "IDROID_DB_COMMITTED=1"
+WAL_CLEANED_MARKER = "IDROID_WAL_CLEANED=1"
 RC_CONCURRENT_MODIFICATION = 42
+RC_LOCK_LOST = 43
 
 REV_CLASS_ITEM = 0
 REV_CLASS_CONTAINER = 1
@@ -1600,24 +1605,32 @@ def push_and_verify_remote_file(
     return local_size, local_sha256, local_md5
 
 
+def _cli_lock_prefix() -> str:
+    host = socket.gethostname().replace(":", "_")
+    return f"cli:{host}:{os.getpid()}"
+
+
 def acquire_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> None:
     lock_dir = f"{itunes_dir}/{LOCK_DIR_NAME}"
-    owner_val = f"cli:{socket.gethostname()}:{os.getpid()}:{int(time.time())}:{run_token}"
     q_lock = shlex.quote(lock_dir)
     q_owner = shlex.quote(f"{lock_dir}/owner")
+    q_owner_tmp = shlex.quote(f"{lock_dir}/owner.tmp.{run_token}")
     q_home = shlex.quote(runner.home_dir)
-    q_owner_val = shlex.quote(owner_val)
+    q_prefix = shlex.quote(_cli_lock_prefix())
+    q_token = shlex.quote(run_token)
     chown_cmd = (
         f"OWNER=$(stat -c %u:%g {q_home}) && chown -R \"$OWNER\" {q_lock}"
         if runner.mode == "su"
         else "true"
     )
+    # Use the device clock (date +%s) for both stale checks and lease timestamps so
+    # host/device clock skew can never expire an active lock prematurely.
     script = (
         f"APP_UID=$(stat -c %u {q_home} 2>/dev/null || id -u); "
+        "now=$(date +%s 2>/dev/null || echo 0); "
         f"if ! mkdir {q_lock} 2>/dev/null; then "
         "  stale=0; "
         f"  cur=$(cat {q_owner} 2>/dev/null || true); "
-        "  now=$(date +%s 2>/dev/null || echo 0); "
         "  if [ -z \"$cur\" ]; then "
         f"    mt=$(stat -c %Y {q_lock} 2>/dev/null || echo 0); "
         "    [ \"$now\" -gt 0 ] && [ $((now - mt)) -gt 5 ] && stale=1; "
@@ -1629,7 +1642,9 @@ def acquire_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> N
         "        elif [ -n \"$old_pid\" ] && [ \"$(stat -c %u \"/proc/$old_pid\" 2>/dev/null)\" != \"$APP_UID\" ]; then stale=1; fi ;; "
         "      cli:*) "
         "        old_ts=$(printf '%s' \"$cur\" | cut -d: -f4); "
-        f"        if [ -n \"$old_ts\" ] && [ \"$now\" -gt 0 ] && [ $((now - old_ts)) -gt {CLI_LOCK_STALE_SECONDS} ]; then stale=1; fi ;; "
+        f"        mt=$(stat -c %Y {q_owner} 2>/dev/null || echo 0); "
+        "        lease=${old_ts:-0}; [ \"$mt\" -gt \"$lease\" ] && lease=$mt; "
+        f"        if [ \"$lease\" -gt 0 ] && [ \"$now\" -gt 0 ] && [ $((now - lease)) -gt {CLI_LOCK_STALE_SECONDS} ]; then stale=1; fi ;; "
         "    esac; "
         "  fi; "
         "  if [ \"$stale\" -eq 1 ]; then "
@@ -1638,7 +1653,8 @@ def acquire_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> N
         "    exit 1; "
         "  fi; "
         "fi; "
-        f"printf '%s\\n' {q_owner_val} > {q_owner} && {chown_cmd}"
+        f"printf '%s:%s:%s\\n' {q_prefix} \"$now\" {q_token} > {q_owner_tmp} && "
+        f"mv {q_owner_tmp} {q_owner} && {chown_cmd}"
     )
     res = runner.shell(script, check=False)
     if res.returncode != 0:
@@ -1646,6 +1662,29 @@ def acquire_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> N
             "another music import is already in progress for this library; "
             f"wait for it to finish (lock: {lock_dir})"
         )
+
+
+def refresh_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> bool:
+    """Refresh the device-clock lease timestamp if and only if we still own the lock."""
+    lock_dir = f"{itunes_dir}/{LOCK_DIR_NAME}"
+    q_owner = shlex.quote(f"{lock_dir}/owner")
+    q_owner_tmp = shlex.quote(f"{lock_dir}/owner.tmp.{run_token}")
+    q_home = shlex.quote(runner.home_dir)
+    q_prefix = shlex.quote(_cli_lock_prefix())
+    q_token = shlex.quote(run_token)
+    chown_cmd = (
+        f"OWNER=$(stat -c %u:%g {q_home}) && chown \"$OWNER\" {q_owner}"
+        if runner.mode == "su"
+        else "true"
+    )
+    script = (
+        f"cur=$(cat {q_owner} 2>/dev/null || true); "
+        f"case \"$cur\" in *:{run_token}) ;; *) exit 1 ;; esac; "
+        "now=$(date +%s 2>/dev/null || echo 0); "
+        f"printf '%s:%s:%s\\n' {q_prefix} \"$now\" {q_token} > {q_owner_tmp} && "
+        f"mv {q_owner_tmp} {q_owner} && {chown_cmd}"
+    )
+    return runner.shell(script, check=False).returncode == 0
 
 
 def release_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> None:
@@ -1657,6 +1696,40 @@ def release_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> N
         f"case \"$cur\" in *:{run_token}) rm -rf {q_lock} ;; esac",
         check=False,
     )
+
+
+class _LockLeaseHeartbeat:
+    """Periodically refreshes the device-clock CLI lock lease during long transfers."""
+
+    def __init__(
+        self,
+        runner: AdbRunner,
+        itunes_dir: str,
+        run_token: str,
+        interval_seconds: float = LOCK_LEASE_REFRESH_SECONDS,
+    ):
+        self._runner = runner
+        self._itunes_dir = itunes_dir
+        self._run_token = run_token
+        self._interval = interval_seconds
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="idroid-lock-lease", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                if not refresh_remote_lock(self._runner, self._itunes_dir, self._run_token):
+                    return
+            except Exception:
+                # Transient transport hiccup; ownership is re-verified before DB commit.
+                pass
 
 
 def sync_database_with_runner(
@@ -1672,8 +1745,11 @@ def sync_database_with_runner(
     live_wal_remote = f"{itunes_dir}/MediaLibrary.sqlitedb-wal"
     live_shm_remote = f"{itunes_dir}/MediaLibrary.sqlitedb-shm"
     backup_remote = f"{itunes_dir}/MediaLibrary.sqlitedb.idroid-orig"
+    lock_owner_remote = f"{itunes_dir}/{LOCK_DIR_NAME}/owner"
 
     for attempt in range(1, MAX_DB_COMMIT_ATTEMPTS + 1):
+        if not refresh_remote_lock(runner, itunes_dir, run_token):
+            raise RuntimeError("lost library import lock before database snapshot")
         staged_remote = f"{itunes_dir}/MediaLibrary.sqlitedb.import.{run_token}.{attempt}"
         backup_tmp_remote = f"{backup_remote}.tmp.{run_token}.{attempt}"
         try:
@@ -1750,6 +1826,9 @@ def sync_database_with_runner(
                 )
                 commit_script = (
                     f"set -e; {_FP_FUNC_SH}"
+                    f"cur_owner=$(cat {shlex.quote(lock_owner_remote)} 2>/dev/null || true); "
+                    f"case \"$cur_owner\" in *:{run_token}) ;; *) "
+                    f"  rm -f {shlex.quote(staged_remote)} || true; exit {RC_LOCK_LOST} ;; esac; "
                     f"cur_db=$(fp_file {shlex.quote(live_db_remote)}); "
                     f"cur_wal=$(fp_file {shlex.quote(live_wal_remote)}); "
                     f"if [ \"$cur_db\" != {shlex.quote(before_db_line)} ] || "
@@ -1758,8 +1837,9 @@ def sync_database_with_runner(
                     f"  exit {RC_CONCURRENT_MODIFICATION}; "
                     "fi; "
                     f"mv {shlex.quote(staged_remote)} {shlex.quote(live_db_remote)}; "
+                    f"printf '{MOVE_MARKER}\\n'; "
+                    f"rm -f {shlex.quote(live_wal_remote)} {shlex.quote(live_shm_remote)}; "
                     f"printf '{COMMIT_MARKER}\\n'; "
-                    f"rm -f {shlex.quote(live_wal_remote)} {shlex.quote(live_shm_remote)} || true; "
                     f"chmod 600 {shlex.quote(live_db_remote)} || true; "
                     f"{chown_post}"
                 )
@@ -1768,9 +1848,18 @@ def sync_database_with_runner(
                 try:
                     res = runner.shell(commit_script, check=False)
                 except Exception as exc:
-                    # Transport failed during replacement: probe if commit actually landed before deciding.
+                    # Transport failed during replacement: verify BOTH DB replacement AND WAL cleanup
+                    # before reporting success.
                     if _confirm_remote_db_state(
-                        runner, itunes_dir, staged_remote, before_db_line, new_size, new_sha256, new_md5, commit_state
+                        runner,
+                        itunes_dir,
+                        staged_remote,
+                        before_db_line,
+                        before_wal_line,
+                        new_size,
+                        new_sha256,
+                        new_md5,
+                        commit_state,
                     ):
                         return summary
                     raise RuntimeError(f"database commit interrupted: {exc}") from exc
@@ -1779,7 +1868,12 @@ def sync_database_with_runner(
                 if COMMIT_MARKER in stdout_text:
                     commit_state["state"] = "committed"
                     return summary
-                if res.returncode == RC_CONCURRENT_MODIFICATION:
+                if MOVE_MARKER in stdout_text:
+                    commit_state["state"] = "committed"
+                if res.returncode == RC_LOCK_LOST and MOVE_MARKER not in stdout_text:
+                    commit_state["state"] = "not_started"
+                    raise RuntimeError("lost library import lock before database commit")
+                if res.returncode == RC_CONCURRENT_MODIFICATION and MOVE_MARKER not in stdout_text:
                     commit_state["state"] = "not_started"
                     print(
                         f"Live database changed during update (attempt {attempt}/{MAX_DB_COMMIT_ATTEMPTS}), retrying..."
@@ -1787,7 +1881,15 @@ def sync_database_with_runner(
                     continue
 
                 if _confirm_remote_db_state(
-                    runner, itunes_dir, staged_remote, before_db_line, new_size, new_sha256, new_md5, commit_state
+                    runner,
+                    itunes_dir,
+                    staged_remote,
+                    before_db_line,
+                    before_wal_line,
+                    new_size,
+                    new_sha256,
+                    new_md5,
+                    commit_state,
                 ):
                     return summary
                 stderr_text = res.stderr.decode("utf-8", errors="replace").strip()
@@ -1817,23 +1919,52 @@ def _confirm_remote_db_state(
     itunes_dir: str,
     staged_remote: str,
     before_db_line: str,
+    before_wal_line: str,
     new_size: int,
     new_sha256: str,
     new_md5: str,
     commit_state: Dict[str, str],
 ) -> bool:
-    """Inspect device state after an ambiguous commit; returns True if new DB is confirmed live."""
+    """Inspect device state after an ambiguous commit; returns True only when DB AND WAL are clean."""
+    live_db_remote = f"{itunes_dir}/MediaLibrary.sqlitedb"
+    live_wal_remote = f"{itunes_dir}/MediaLibrary.sqlitedb-wal"
+    live_shm_remote = f"{itunes_dir}/MediaLibrary.sqlitedb-shm"
     try:
-        cur_db_line, _ = remote_db_snapshot(runner, itunes_dir)
+        cur_db_line, cur_wal_line = remote_db_snapshot(runner, itunes_dir)
         cur_db_fp = parse_remote_fingerprint(cur_db_line)
+        cur_wal_fp = parse_remote_fingerprint(cur_wal_line)
+        db_replaced = False
         try:
             verify_fingerprint_matches_local(
                 cur_db_fp, new_size, new_sha256, new_md5, "MediaLibrary.sqlitedb"
             )
-            commit_state["state"] = "committed"
-            return True
+            db_replaced = True
         except Exception:
-            pass
+            db_replaced = False
+
+        if db_replaced:
+            # Replacement succeeded: uploaded audio must be retained regardless of WAL cleanup.
+            commit_state["state"] = "committed"
+            if not cur_wal_fp["exists"] or int(cur_wal_fp["size"]) == 0:
+                return True
+            # If the exact pre-replacement WAL was left behind because transport dropped between
+            # mv and rm -f, quiesce the guest and remove it only if DB & WAL are still unchanged.
+            if before_wal_line != "ABSENT" and cur_wal_line == before_wal_line:
+                stop_remote_media_daemons(runner)
+                cleanup_res = runner.shell(
+                    f"set -e; {_FP_FUNC_SH}"
+                    f"d=$(fp_file {shlex.quote(live_db_remote)}); "
+                    f"w=$(fp_file {shlex.quote(live_wal_remote)}); "
+                    f"if [ \"$d\" = {shlex.quote(cur_db_line)} ] && "
+                    f"[ \"$w\" = {shlex.quote(before_wal_line)} ]; then "
+                    f"  rm -f {shlex.quote(live_wal_remote)} {shlex.quote(live_shm_remote)}; "
+                    f"  printf '{WAL_CLEANED_MARKER}\\n'; "
+                    "fi",
+                    check=False,
+                )
+                return WAL_CLEANED_MARKER in cleanup_res.stdout.decode("utf-8", errors="replace")
+            return False
+
         staged_exists = (
             runner.shell(f"[ -f {shlex.quote(staged_remote)} ]", check=False).returncode == 0
         )
@@ -1849,6 +1980,7 @@ def import_with_runner(
     runner: AdbRunner,
     valid_probes: Sequence[dict],
     playlist_name: Optional[str] = None,
+    lease_refresh_seconds: float = LOCK_LEASE_REFRESH_SECONDS,
 ) -> Dict[str, int]:
     """Stream probed tracks to device and atomically commit them to MediaLibrary.sqlitedb."""
     music_dir = f"{runner.home_dir}/root/private/var/mobile/Media/iTunes_Control/Music"
@@ -1856,6 +1988,8 @@ def import_with_runner(
     run_token = uuid.uuid4().hex[:12]
 
     acquire_remote_lock(runner, itunes_dir, run_token)
+    heartbeat = _LockLeaseHeartbeat(runner, itunes_dir, run_token, lease_refresh_seconds)
+    heartbeat.start()
     commit_state = {"state": "not_started"}
     uploaded_relpaths: List[str] = []
 
@@ -1944,6 +2078,9 @@ def import_with_runner(
         dt = max(0.01, time.time() - t0)
         print(f"Transferred {total_bytes / (1024 * 1024):.1f} MiB in {dt:.1f}s")
 
+        if not refresh_remote_lock(runner, itunes_dir, run_token):
+            raise RuntimeError("lost library import lock during audio transfer")
+
         if runner.mode == "su":
             runner.shell(
                 f"OWNER=$(stat -c %u:%g {shlex.quote(runner.home_dir)}) && "
@@ -1982,6 +2119,7 @@ def import_with_runner(
             )
         raise
     finally:
+        heartbeat.stop()
         try:
             release_remote_lock(runner, itunes_dir, run_token)
         except Exception:

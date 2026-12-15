@@ -292,13 +292,17 @@ class FakeAdbRunner:
         self.serial = "FAKE-SERIAL"
         self.mode = mode
         self.home_dir = home_dir
+        self.device_clock = 1_800_000_000
         self.truncate_push_bytes = None
         self.fail_mv_once = False
         self.fail_mv_always = False
         self.mutate_live_db_before_commit_once = False
         self.drop_transport_on_commit = False
         self.drop_transport_after_mv = False
+        self.mutate_wal_on_drop_after_mv = False
+        self.revoke_lock_before_commit = False
         self.fail_lock_release = False
+        self.lock_refresh_count = 0
         self.shell_calls = []
 
     def _fp_line(self, path: str) -> str:
@@ -352,18 +356,52 @@ class FakeAdbRunner:
     def shell(self, script: str, check: bool = True) -> subprocess.CompletedProcess:
         self.shell_calls.append(script)
 
-        # Lock acquire
+        # Lock acquire (with simulated device-clock stale detection)
         if "mkdir " in script and import_music.LOCK_DIR_NAME in script:
             lock_dir = os.path.join(
                 self.home_dir,
                 "root/private/var/mobile/Media/iTunes_Control/iTunes",
                 import_music.LOCK_DIR_NAME,
             )
+            owner_path = os.path.join(lock_dir, "owner")
+            # Extract token from final `printf '%s:%s:%s\n' <prefix> "$now" <token>`
+            tok = shlex.split(script.rsplit('"$now" ', 1)[1])[0]
             if os.path.exists(lock_dir):
-                return subprocess.CompletedProcess(script, 1, b"", b"locked")
+                stale = False
+                if os.path.isfile(owner_path):
+                    with open(owner_path, encoding="utf-8") as f:
+                        cur = f.read().strip()
+                    parts = cur.split(":")
+                    if len(parts) >= 5 and parts[0] == "cli":
+                        lease = int(parts[3])
+                        if self.device_clock - lease > import_music.CLI_LOCK_STALE_SECONDS:
+                            stale = True
+                if not stale:
+                    return subprocess.CompletedProcess(script, 1, b"", b"locked")
+                shutil.rmtree(lock_dir, ignore_errors=True)
             os.mkdir(lock_dir)
-            with open(os.path.join(lock_dir, "owner"), "w") as f:
-                f.write("cli:fake:1:9999999999:tok\n")
+            with open(owner_path, "w", encoding="utf-8") as f:
+                f.write(f"cli:fake:1:{self.device_clock}:{tok}\n")
+            return subprocess.CompletedProcess(script, 0, b"", b"")
+
+        # Lock lease refresh
+        if import_music.LOCK_DIR_NAME in script and "owner.tmp." in script:
+            lock_dir = os.path.join(
+                self.home_dir,
+                "root/private/var/mobile/Media/iTunes_Control/iTunes",
+                import_music.LOCK_DIR_NAME,
+            )
+            owner_path = os.path.join(lock_dir, "owner")
+            tok = script.split("case \"$cur\" in *:", 1)[1].split(")", 1)[0]
+            if not os.path.isfile(owner_path):
+                return subprocess.CompletedProcess(script, 1, b"", b"missing")
+            with open(owner_path, encoding="utf-8") as f:
+                cur = f.read().strip()
+            if not cur.endswith(f":{tok}"):
+                return subprocess.CompletedProcess(script, 1, b"", b"not owner")
+            with open(owner_path, "w", encoding="utf-8") as f:
+                f.write(f"cli:fake:1:{self.device_clock}:{tok}\n")
+            self.lock_refresh_count += 1
             return subprocess.CompletedProcess(script, 0, b"", b"")
 
         # Lock release
@@ -375,11 +413,36 @@ class FakeAdbRunner:
                 "root/private/var/mobile/Media/iTunes_Control/iTunes",
                 import_music.LOCK_DIR_NAME,
             )
-            shutil.rmtree(lock_dir, ignore_errors=True)
+            owner_path = os.path.join(lock_dir, "owner")
+            tok = script.split("case \"$cur\" in *:", 1)[1].split(")", 1)[0]
+            if os.path.isfile(owner_path):
+                with open(owner_path, encoding="utf-8") as f:
+                    cur = f.read().strip()
+                if cur.endswith(f":{tok}"):
+                    shutil.rmtree(lock_dir, ignore_errors=True)
             return subprocess.CompletedProcess(script, 0, b"", b"")
 
         # Stop daemons
         if "for p in /proc/[0-9]*" in script:
+            return subprocess.CompletedProcess(script, 0, b"", b"")
+
+        # Guarded stale-WAL cleanup during recovery
+        if import_music.WAL_CLEANED_MARKER in script:
+            itunes = os.path.join(
+                self.home_dir, "root/private/var/mobile/Media/iTunes_Control/iTunes"
+            )
+            live_db = os.path.join(itunes, "MediaLibrary.sqlitedb")
+            live_wal = live_db + "-wal"
+            live_shm = live_db + "-shm"
+            exp_db = shlex.split(script.split('if [ "$d" = ', 1)[1].split(" ] &&", 1)[0])[0]
+            exp_wal = shlex.split(script.split('[ "$w" = ', 1)[1].split(" ]; then", 1)[0])[0]
+            if self._fp_line(live_db) == exp_db and self._fp_line(live_wal) == exp_wal:
+                for extra in (live_wal, live_shm):
+                    if os.path.exists(extra):
+                        os.unlink(extra)
+                return subprocess.CompletedProcess(
+                    script, 0, (import_music.WAL_CLEANED_MARKER + "\n").encode(), b""
+                )
             return subprocess.CompletedProcess(script, 0, b"", b"")
 
         # Atomic commit script
@@ -390,17 +453,13 @@ class FakeAdbRunner:
             live_db = os.path.join(itunes, "MediaLibrary.sqlitedb")
             live_wal = live_db + "-wal"
             live_shm = live_db + "-shm"
-            if self.mutate_live_db_before_commit_once:
-                self.mutate_live_db_before_commit_once = False
-                # Simulate user editing a playlist while import was running!
-                conn = sqlite3.connect(live_db)
-                conn.execute(
-                    "INSERT INTO _MLDatabaseProperties(key, value) VALUES('UserEditMarker', 'kept')"
-                )
-                conn.commit()
-                conn.close()
+            owner_path = os.path.join(itunes, import_music.LOCK_DIR_NAME, "owner")
 
-            # Parse expected db/wal lines and staged path from commit script.
+            if self.revoke_lock_before_commit:
+                self.revoke_lock_before_commit = False
+                with open(owner_path, "w", encoding="utf-8") as f:
+                    f.write("cli:other:99:1800009999:other_tok\n")
+
             staged = None
             for tok in shlex.split(script):
                 if ".import." in tok:
@@ -408,9 +467,28 @@ class FakeAdbRunner:
                     break
             assert staged is not None
 
+            # Verify lock ownership before mv
+            exp_tok = script.split('case "$cur_owner" in *:', 1)[1].split(")", 1)[0]
+            cur_owner = ""
+            if os.path.isfile(owner_path):
+                with open(owner_path, encoding="utf-8") as f:
+                    cur_owner = f.read().strip()
+            if not cur_owner.endswith(f":{exp_tok}"):
+                if os.path.exists(staged):
+                    os.unlink(staged)
+                return subprocess.CompletedProcess(script, import_music.RC_LOCK_LOST, b"", b"")
+
+            if self.mutate_live_db_before_commit_once:
+                self.mutate_live_db_before_commit_once = False
+                conn = sqlite3.connect(live_db)
+                conn.execute(
+                    "INSERT INTO _MLDatabaseProperties(key, value) VALUES('UserEditMarker', 'kept')"
+                )
+                conn.commit()
+                conn.close()
+
             cur_db = self._fp_line(live_db)
             cur_wal = self._fp_line(live_wal)
-            # Extract expected strings from shlex-quoted comparison clauses.
             exp_db = script.split('cur_db" != ', 1)[1].split(" ] ||", 1)[0]
             exp_wal = script.split('cur_wal" != ', 1)[1].split(" ]; then", 1)[0]
             exp_db = shlex.split(exp_db)[0]
@@ -432,12 +510,18 @@ class FakeAdbRunner:
             os.replace(staged, live_db)
             if self.drop_transport_after_mv:
                 self.drop_transport_after_mv = False
+                if self.mutate_wal_on_drop_after_mv and os.path.exists(live_wal):
+                    with open(live_wal, "ab") as wf:
+                        wf.write(b"NEW-GUEST-WAL-FRAME")
                 raise RuntimeError("simulated adb disconnect right after mv")
             for extra in (live_wal, live_shm):
                 if os.path.exists(extra):
                     os.unlink(extra)
             return subprocess.CompletedProcess(
-                script, 0, (import_music.COMMIT_MARKER + "\n").encode(), b""
+                script,
+                0,
+                (import_music.MOVE_MARKER + "\n" + import_music.COMMIT_MARKER + "\n").encode(),
+                b"",
             )
 
         # Remote snapshot / fp_file
@@ -1052,6 +1136,106 @@ class ImportMusicTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "database commit interrupted"):
                     import_music.import_with_runner(runner3, probes3)
             self.assertEqual(len(self._list_audio_files(music3)), 1)
+
+    def test_disconnect_after_mv_with_nonempty_wal_cleans_stale_wal_before_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Create a live DB with an uncheckpointed non-empty WAL frame.
+            runner1, probes1, live_db1, music1 = self._setup_fake_guest(os.path.join(td, "g1"))
+            wal_conn = sqlite3.connect(live_db1)
+            wal_conn.execute("PRAGMA wal_autocheckpoint = 0")
+            wal_conn.execute(
+                "INSERT INTO _MLDatabaseProperties(key, value) VALUES('WalOrigin', 'present')"
+            )
+            wal_conn.commit()
+            # Keep a snapshot of the non-empty WAL on disk (SQLite checkpoints on clean close).
+            live_wal1 = live_db1 + "-wal"
+            self.assertTrue(os.path.isfile(live_wal1) and os.path.getsize(live_wal1) > 0)
+            with open(live_wal1, "rb") as f:
+                wal_bytes = f.read()
+            with open(live_db1, "rb") as f:
+                db_bytes = f.read()
+            wal_conn.close()
+            with open(live_db1, "wb") as f:
+                f.write(db_bytes)
+            with open(live_wal1, "wb") as f:
+                f.write(wal_bytes)
+
+            runner1.drop_transport_after_mv = True
+            summary = import_music.import_with_runner(runner1, probes1)
+            self.assertEqual(summary["imported"], 1)
+            self.assertEqual(len(self._list_audio_files(music1)), 1)
+            # Stale original WAL must have been removed before reporting success!
+            self.assertFalse(os.path.exists(live_wal1))
+            conn = sqlite3.connect(live_db1)
+            try:
+                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT value FROM _MLDatabaseProperties WHERE key = 'WalOrigin'"
+                    ).fetchone(),
+                    ("present",),
+                )
+                self.assertEqual(conn.execute("SELECT count(*) FROM item").fetchone()[0], 1)
+            finally:
+                conn.close()
+
+            # 2) If a DIFFERENT non-empty WAL appears after disconnect-after-mv, recovery must NOT
+            # delete it or falsely report success, while still retaining the uploaded audio!
+            runner2, probes2, live_db2, music2 = self._setup_fake_guest(os.path.join(td, "g2"))
+            wal_conn2 = sqlite3.connect(live_db2)
+            wal_conn2.execute("PRAGMA wal_autocheckpoint = 0")
+            wal_conn2.execute(
+                "INSERT INTO _MLDatabaseProperties(key, value) VALUES('WalOrigin', 'present')"
+            )
+            wal_conn2.commit()
+            live_wal2 = live_db2 + "-wal"
+            with open(live_wal2, "rb") as f:
+                wal_bytes2 = f.read()
+            with open(live_db2, "rb") as f:
+                db_bytes2 = f.read()
+            wal_conn2.close()
+            with open(live_db2, "wb") as f:
+                f.write(db_bytes2)
+            with open(live_wal2, "wb") as f:
+                f.write(wal_bytes2)
+
+            runner2.drop_transport_after_mv = True
+            runner2.mutate_wal_on_drop_after_mv = True
+            with self.assertRaisesRegex(RuntimeError, "database commit interrupted"):
+                import_music.import_with_runner(runner2, probes2)
+            self.assertTrue(os.path.exists(live_wal2))
+            self.assertEqual(len(self._list_audio_files(music2)), 1)
+
+    def test_cli_lock_lease_refresh_and_ownership_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            runner, probes, live_db, music_dir = self._setup_fake_guest(td)
+            itunes_dir = os.path.dirname(live_db)
+
+            # Importer 1 acquires lock at t0; simulate a 40-minute transfer with lease refreshes.
+            import_music.acquire_remote_lock(runner, itunes_dir, "tok1")
+            runner.device_clock += 1200  # +20 min
+            self.assertTrue(import_music.refresh_remote_lock(runner, itunes_dir, "tok1"))
+            runner.device_clock += 1200  # +40 min total (> 30 min TTL, but refreshed at +20 min!)
+
+            # Importer 2 must NOT be able to reclaim the active refreshed lock!
+            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                import_music.acquire_remote_lock(runner, itunes_dir, "tok2")
+
+            # Advance past TTL without refreshing -> lock is now stale and reclaimable.
+            runner.device_clock += import_music.CLI_LOCK_STALE_SECONDS + 10
+            import_music.acquire_remote_lock(runner, itunes_dir, "tok2")
+            self.assertFalse(import_music.refresh_remote_lock(runner, itunes_dir, "tok1"))
+            import_music.release_remote_lock(runner, itunes_dir, "tok2")
+
+            # If ownership is lost right before commit, publication aborts cleanly without touching DB.
+            with open(live_db, "rb") as f:
+                orig_bytes = f.read()
+            runner.revoke_lock_before_commit = True
+            with self.assertRaisesRegex(RuntimeError, "lost library import lock"):
+                import_music.import_with_runner(runner, probes)
+            with open(live_db, "rb") as f:
+                self.assertEqual(f.read(), orig_bytes)
+            self.assertEqual(self._list_audio_files(music_dir), [])
 
     def test_stop_daemons_script_scopes_to_selected_guest_root(self) -> None:
         pad_script = import_music.build_stop_daemons_script("/data/user/0/dev.idroid.panel/files/pad")

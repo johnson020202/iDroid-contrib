@@ -577,8 +577,10 @@ final class MusicLibraryPlan {
                     BigInteger denom = BigInteger.valueOf(count + 1L);
                     for (int k = 1; k <= count; k++) {
                         Candidate c = all.get(start + k - 1);
+                        // gap > 0 and k < count + 1, so the quotient is strictly within (0, gap) and fits in long.
+                        // Use longValue() (API 1+) rather than longValueExact() (API 31+) for Android 11 support.
                         long order = lo + gap.multiply(BigInteger.valueOf(k))
-                                .divide(denom).longValueExact();
+                                .divide(denom).longValue();
                         SortEntry entry = new SortEntry(c.name, order, c.section, c.sortKey);
                         entries.put(c.name, entry);
                         inserted.add(entry);

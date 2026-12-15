@@ -26,6 +26,16 @@ public final class FirmwareReadyTest {
     private static void check(Context c, Device d, long... inflated) throws IOException {
         Device.select(c, d);
         if (Device.current(c) != d || !FirmwareDownload.dir(c).mkdir()) throw new AssertionError(d);
+        File tree = FirmwareDownload.file(c, d.members[0]);
+        if (FirmwareDownload.hasFiles(c)) throw new AssertionError("empty firmware directory");
+        for (boolean directory : new boolean[] {false, true}) {
+            if (!directory) length(tree, 1);
+            else if (!tree.mkdir()) throw new AssertionError(tree);
+            expect(c, "invalid file only", false, 0);
+            if (!FirmwareDownload.hasFiles(c)) throw new AssertionError("no cleanup offered");
+            FirmwareDownload.delete(c);
+            if (FirmwareDownload.hasFiles(c)) throw new AssertionError("cleanup failed");
+        }
         long total = d.downloadTotal();
         for (int i = 0; i < d.members.length; i++)
             length(FirmwareDownload.file(c, d.members[i]), i < inflated.length ? inflated[i] : d.sizes[i]);

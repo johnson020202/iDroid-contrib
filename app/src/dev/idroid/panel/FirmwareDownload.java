@@ -178,11 +178,23 @@ final class FirmwareDownload {
         status.done = 0;
     }
 
-    static boolean deleteMember(Context c, String member) {
+    private static File[] memberFiles(Context c, String member) {
         File list = chunks(c, member);
         File part = part(c, member);
+        return new File[] {part, new File(part.getPath() + ".inflated"), list,
+                new File(list.getPath() + ".new"), file(c, member)};
+    }
+
+    // An invalid file may take space even when none of its bytes count towards a retry.
+    static boolean hasFiles(Context c) {
+        for (String m : Device.current(c).members)
+            for (File f : memberFiles(c, m)) if (f.exists()) return true;
+        return false;
+    }
+
+    static boolean deleteMember(Context c, String member) {
         boolean deleted = true;
-        for (File f : new File[] {part, new File(part.getPath() + ".inflated"), list, new File(list.getPath() + ".new"), file(c, member)}) {
+        for (File f : memberFiles(c, member)) {
             if (!f.delete() && f.exists()) {
                 Log.w(TAG, "cannot delete " + f);
                 deleted = false;

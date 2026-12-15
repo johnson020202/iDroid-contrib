@@ -178,6 +178,67 @@ int main() {
             strcmp(out, "/private/tmp/new-name") == 0,
         "renamed object updates listed slot so evicting object does not expose stale hint");
 
+  // 5b. Cross-process colliding objects must not evict parent's process-local bookmark fallback,
+  //     and a stale shared listed hint still leaves parent's local entry available.
+  constexpr uint64_t kDeepIno = 750001;
+  constexpr uint64_t kDeepCollideIno = kDeepIno + 2048;  // guaranteed same shm slot mod 2048
+  const char* deep_bookmark = "/private/var/mobile/a/b/c/d/e/f/g/h/i/j/deep-bookmark.epub";
+  trap::record_inode_path(kVarFsid, kDeepIno, deep_bookmark);
+  pid = fork();
+  if (pid < 0) {
+    perror("fork");
+    return 2;
+  }
+  if (pid == 0) {
+    trap::record_inode_path(kVarFsid, kDeepCollideIno, "/private/tmp/child-colliding-object");
+    _exit(0);
+  }
+  waitpid(pid, &status, 0);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "colliding child exited cleanly");
+  check(trap::lookup_inode_path(kVarFsid, kDeepIno, out, sizeof out) &&
+            strcmp(out, deep_bookmark) == 0,
+        "parent resolves deep bookmark via local fallback after child evicts shared slot");
+
+  pid = fork();
+  if (pid < 0) {
+    perror("fork");
+    return 2;
+  }
+  if (pid == 0) {
+    trap::note_inode_path(kVarFsid, kDeepIno, "/private/tmp/stale-shared-listed");
+    _exit(0);
+  }
+  waitpid(pid, &status, 0);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "stale-hint child exited cleanly");
+  check(trap::lookup_local_inode_path(kVarFsid, kDeepIno, out, sizeof out) &&
+            strcmp(out, deep_bookmark) == 0,
+        "parent local fallback preserves deep bookmark alongside stale shared hint");
+
+  // 5c. Directory-only (listed) hints also keep process-local protection when another
+  //     process overwrites the shared listed slot with a colliding inode.
+  constexpr uint64_t kDeepListedIno = 760001;
+  constexpr uint64_t kDeepListedCollideIno = kDeepListedIno + 2048;  // guaranteed same shm slot mod 2048
+  const char* deep_listed = "/private/var/mobile/a/b/c/d/e/f/g/h/i/j/deep-listed.txt";
+  const char* child_colliding_listed = "/private/tmp/child-colliding-listed";
+  trap::note_inode_path(kVarFsid, kDeepListedIno, deep_listed);
+  pid = fork();
+  if (pid < 0) {
+    perror("fork");
+    return 2;
+  }
+  if (pid == 0) {
+    trap::note_inode_path(kVarFsid, kDeepListedCollideIno, child_colliding_listed);
+    _exit(0);
+  }
+  waitpid(pid, &status, 0);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "colliding-listed child exited cleanly");
+  check(trap::lookup_inode_path(kVarFsid, kDeepListedCollideIno, out, sizeof out) &&
+            strcmp(out, child_colliding_listed) == 0,
+        "child colliding listing overwrote shared listed slot");
+  check(trap::lookup_inode_path(kVarFsid, kDeepListedIno, out, sizeof out) &&
+            strcmp(out, deep_listed) == 0,
+        "parent resolves directory-only deep hint via local fallback after shared listed eviction");
+
   // 6. Fallback walk prioritizes AppGroup and Data/Application ahead of /private/var/mobile/Library,
   //    and a miss does not evict existing object entries.
   const char* tmp = getenv("TMPDIR");
@@ -225,12 +286,15 @@ int main() {
     check(trap::find_inode_path(kVarFsid, static_cast<uint64_t>(st_epub.st_ino), out, sizeof out) &&
               strcmp(out, want_epub) == 0,
           "find_inode_path locates AppGroup file despite Library entry flood");
+    check(trap::lookup_inode_path(kVarFsid, static_cast<uint64_t>(st_epub.st_ino), out, sizeof out) &&
+              strcmp(out, want_epub) == 0,
+          "find_inode_path hit populates shared cache for AppGroup file");
     check(trap::find_inode_path(kVarFsid, static_cast<uint64_t>(st_doc.st_ino), out, sizeof out) &&
               strcmp(out, want_doc) == 0,
           "find_inode_path locates Data/Application file despite Library entry flood");
-    check(trap::lookup_inode_path(kVarFsid, static_cast<uint64_t>(st_epub.st_ino), out, sizeof out) &&
-              strcmp(out, want_epub) == 0,
-          "find_inode_path hit populates shared cache");
+    check(trap::lookup_inode_path(kVarFsid, static_cast<uint64_t>(st_doc.st_ino), out, sizeof out) &&
+              strcmp(out, want_doc) == 0,
+          "find_inode_path hit populates shared cache for Data/Application file");
 
     // A miss must not evict cached object entries.
     constexpr uint64_t kPreserveIno = 800001;
@@ -243,6 +307,69 @@ int main() {
   }
 
   rm_rf(root_s);
+
+  // 7. A large or overly deep AppGroup tree cannot starve Data/Application or the
+  //    base /private/var/mobile traversal (e.g. Containers/Shared and /private/var/tmp).
+  char root2[path::kMax];
+  snprintf(root2, sizeof root2, "%s/inocachetest2.XXXXXX", tmp);
+  if (!mkdtemp(root2)) {
+    perror("mkdtemp");
+    return 2;
+  }
+  std::string root2_s(root2);
+  std::string ag_flood = root2_s + "/private/var/mobile/Containers/Shared/AppGroup/FLOOD-UUID";
+  std::string ag_deep = root2_s + "/private/var/mobile/Containers/Shared/AppGroup/DEEP-UUID/d5/d6/d7/d8/d9";
+  std::string app2_dir = root2_s + "/private/var/mobile/Containers/Data/Application/APP-UUID/Documents";
+  std::string var_tmp = root2_s + "/private/var/tmp";
+  bool tree2_ok = mkdir_p(ag_flood) && mkdir_p(ag_deep) && mkdir_p(app2_dir) && mkdir_p(var_tmp);
+  for (int i = 0; tree2_ok && i < 2500; ++i) {
+    char fn[64];
+    snprintf(fn, sizeof fn, "/g%05d", i);
+    int fd = open((ag_flood + fn).c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      tree2_ok = false;
+      break;
+    }
+    close(fd);
+  }
+  for (int i = 0; tree2_ok && i < 2500; ++i) {
+    char fn[64];
+    snprintf(fn, sizeof fn, "/z%05d", i);
+    int fd = open((ag_deep + fn).c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      tree2_ok = false;
+      break;
+    }
+    close(fd);
+  }
+  std::string app2_file = app2_dir + "/doc.txt";
+  std::string tmp_file = var_tmp + "/outside.txt";
+  if (tree2_ok) {
+    int fd1 = open(app2_file.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    int fd2 = open(tmp_file.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    tree2_ok = fd1 >= 0 && fd2 >= 0;
+    if (fd1 >= 0) close(fd1);
+    if (fd2 >= 0) close(fd2);
+  }
+  check(tree2_ok, "created large AppGroup budget-isolation tree");
+  if (tree2_ok) {
+    path::set_root(root2);
+    struct stat st_shared{}, st_app2{}, st_tmp{};
+    std::string shared_host = root2_s + "/private/var/mobile/Containers/Shared";
+    check(lstat(shared_host.c_str(), &st_shared) == 0 && lstat(app2_file.c_str(), &st_app2) == 0 &&
+              lstat(tmp_file.c_str(), &st_tmp) == 0,
+          "lstat budget-isolation targets");
+    check(trap::find_inode_path(kVarFsid, static_cast<uint64_t>(st_app2.st_ino), out, sizeof out) &&
+              strcmp(out, "/private/var/mobile/Containers/Data/Application/APP-UUID/Documents/doc.txt") == 0,
+          "large AppGroup does not starve Data/Application");
+    check(trap::find_inode_path(kVarFsid, static_cast<uint64_t>(st_shared.st_ino), out, sizeof out) &&
+              strcmp(out, "/private/var/mobile/Containers/Shared") == 0,
+          "large AppGroup does not starve Containers/Shared ancestor");
+    check(trap::find_inode_path(kVarFsid, static_cast<uint64_t>(st_tmp.st_ino), out, sizeof out) &&
+              strcmp(out, "/private/var/tmp/outside.txt") == 0,
+          "large AppGroup does not starve /private/var/tmp outside container");
+  }
+  rm_rf(root2_s);
   if (failures) {
     fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

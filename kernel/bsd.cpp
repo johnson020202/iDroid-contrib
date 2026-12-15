@@ -2418,22 +2418,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
         }
+        auto path_stale = [&]() {
+          struct stat st;
+          int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
+          if (rc != 0) return errno == ENOENT || errno == ENOTDIR;
+          return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
+        };
         if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
             d::is_macos_sealed_host_path(host)) {
-          struct stat st;
           *err_out = d::EROFS_;
-          *stale_out = stat(host, &st) == 0 &&
-                       (static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid);
+          *stale_out = path_stale();
           return -1;
         }
         int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
         if (fd < 0) {
           const int e = errno;
-          struct stat st;
           *err_out = d::err(e);
-          *stale_out = (e == ENOENT || e == ENOTDIR) ||
-                       (stat(host, &st) == 0 &&
-                        (static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid));
+          *stale_out = (e == ENOENT || e == ENOTDIR) || path_stale();
           return -1;
         }
         // The number must be the file's, and the volume the one asked for. A volume this kernel
@@ -2451,12 +2452,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         return fd;
       };
-      char guest[path::kMax];
+      char guest[path::kMax], local[path::kMax];
       int fd = -1;
       int err = d::ENOENT_;
       bool stale = true;
       if (lookup_inode_path(fsid, ino, guest, sizeof guest)) {
         fd = try_open(guest, &err, &stale);
+        if (fd < 0 && stale && lookup_local_inode_path(fsid, ino, local, sizeof local) &&
+            strcmp(local, guest) != 0) {
+          fd = try_open(local, &err, &stale);
+        }
       }
       if (fd < 0 && stale) {
         if (find_inode_path(fsid, ino, guest, sizeof guest)) {
@@ -2480,15 +2485,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
       uint32_t fsid[2];
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
-      char cached[path::kMax];
-      const char* known = loader::known_path(fsid[0], a[3]);
-      if (!known && lookup_inode_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached)) {
+      const int32_t dev = static_cast<int32_t>(fsid[0]);
+      auto matches_live = [&](const char* candidate) {
         char hp[path::kMax];
         struct stat st;
-        if (path::resolve(cached, false, hp) == 0 && lstat(hp, &st) == 0 &&
-            volume_dev(hp) == static_cast<int32_t>(fsid[0]) &&
-            static_cast<uint64_t>(st.st_ino) == a[3]) {
+        return path::resolve(candidate, false, hp) == 0 && lstat(hp, &st) == 0 &&
+               volume_dev(hp) == dev && static_cast<uint64_t>(st.st_ino) == a[3];
+      };
+      char cached[path::kMax], local[path::kMax];
+      const char* known = loader::known_path(fsid[0], a[3]);
+      if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
+        if (matches_live(cached)) {
           known = cached;
+        } else if (lookup_local_inode_path(dev, a[3], local, sizeof local) &&
+                   strcmp(local, cached) != 0 && matches_live(local)) {
+          known = local;
         }
       }
       // A file the cache has not seen: the volume's own tree is walked for the inode, once,

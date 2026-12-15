@@ -23,6 +23,7 @@ import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.StructStat;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -34,14 +35,23 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -60,6 +70,10 @@ final class MusicImporter {
     private static final int PICK_MUSIC = 0x4D55;
     private static final long MIN_FREE_HEADROOM_BYTES = 64L * 1024L * 1024L;
     private static final long DAEMON_EXIT_WAIT_MS = 2500L;
+    private static final int MAX_DB_COMMIT_ATTEMPTS = 3;
+    private static final long CLI_LOCK_STALE_SECONDS = 1800L;
+    private static final long OWNERLESS_LOCK_STALE_MS = 5000L;
+    private static final String LOCK_DIR_NAME = ".idroid-music-import.lock";
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static final AtomicBoolean BUSY = new AtomicBoolean(false);
@@ -182,16 +196,23 @@ final class MusicImporter {
             toast(app, app.getString(R.string.music_open_app_first));
             return;
         }
+        File dbDir = liveDb.getParentFile();
+        File lockDir = new File(dbDir, LOCK_DIR_NAME);
         File musicRoot = musicRootDir(home);
-        File tmpDir = new File(musicRoot, ".import-tmp");
+        String runToken = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        File tmpDir = new File(musicRoot, ".import-tmp-" + runToken);
         List<File> createdAudioFiles = new ArrayList<>();
         List<MusicLibraryPlan.TrackInfo> stagedTracks = new ArrayList<>();
+        AtomicBoolean dbCommitted = new AtomicBoolean(false);
+        boolean lockHeld = false;
         int skipped = 0;
 
         try {
+            acquireLibraryLock(lockDir, runToken);
+            lockHeld = true;
             ensureDir(musicRoot, 0755);
-            deleteTree(tmpDir);
-            ensureDir(tmpDir, 0700);
+            Files.createDirectory(tmpDir.toPath());
+            chmodSafe(tmpDir, 0700);
 
             // Track existing filenames per F00..F49 folder to prevent collisions.
             Map<Integer, Set<String>> folderNames = new HashMap<>();
@@ -251,7 +272,7 @@ final class MusicImporter {
                 return;
             }
 
-            applyToDatabase(liveDb, stagedTracks);
+            applyToDatabase(home, liveDb, stagedTracks, runToken, dbCommitted);
 
             String summary = skipped > 0
                     ? app.getString(R.string.music_import_done_skipped, stagedTracks.size(), skipped)
@@ -261,62 +282,99 @@ final class MusicImporter {
                     + " track(s), skipped " + skipped);
         } catch (IOException | RuntimeException e) {
             Log.w(TAG, "music import failed", e);
-            for (File f : createdAudioFiles) {
-                if (!f.delete() && f.exists()) {
-                    Log.w(TAG, "music import: failed to roll back " + f);
+            if (!dbCommitted.get()) {
+                for (File f : createdAudioFiles) {
+                    if (!f.delete() && f.exists()) {
+                        Log.w(TAG, "music import: failed to roll back " + f);
+                    }
                 }
             }
             toast(app, app.getString(R.string.music_import_failed,
                     e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         } finally {
-            deleteTree(tmpDir);
+            if (tmpDir.exists() && !FirmwareInstall.deleteTree(tmpDir)) {
+                Log.w(TAG, "music import: failed to clean up " + tmpDir);
+            }
+            if (lockHeld) {
+                releaseLibraryLock(lockDir, runToken);
+            }
         }
     }
 
-    private static void applyToDatabase(File liveDb, List<MusicLibraryPlan.TrackInfo> tracks)
+    private static void applyToDatabase(File home, File liveDb,
+                                        List<MusicLibraryPlan.TrackInfo> tracks,
+                                        String runToken, AtomicBoolean dbCommitted)
             throws IOException {
         File dbDir = liveDb.getParentFile();
-        File stagedDb = new File(dbDir, "MediaLibrary.sqlitedb.import");
-        File stagedWal = new File(dbDir, "MediaLibrary.sqlitedb.import-wal");
-        File stagedShm = new File(dbDir, "MediaLibrary.sqlitedb.import-shm");
         File liveWal = new File(dbDir, "MediaLibrary.sqlitedb-wal");
         File liveShm = new File(dbDir, "MediaLibrary.sqlitedb-shm");
         File backupDb = new File(dbDir, "MediaLibrary.sqlitedb.idroid-orig");
 
-        cleanupStagedDb(stagedDb, stagedWal, stagedShm);
-        try {
-            // Quiesce iOS media daemons before copying so the WAL snapshot is consistent.
-            stopMediaDaemons(liveDb);
-
-            copyFile(liveDb, stagedDb);
-            if (liveWal.isFile() && liveWal.length() > 0) {
-                copyFile(liveWal, stagedWal);
-            }
-
-            if (!backupDb.exists()) {
-                saveCheckpointedBackup(stagedDb, stagedWal, backupDb);
-            }
-
-            updateStagedDatabase(stagedDb, tracks);
-
-            // Re-check that no media daemon respawned during the SQLite update.
-            stopMediaDaemons(liveDb);
-
-            // Rename atomically before unlinking stale WAL/SHM so a rename failure cannot
-            // leave the previous live DB paired with a deleted WAL.
-            if (!stagedDb.renameTo(liveDb)) {
-                throw new IOException("failed to replace MediaLibrary.sqlitedb");
-            }
-            liveWal.delete();
-            liveShm.delete();
-            chmodSafe(liveDb, 0600);
-        } finally {
+        for (int attempt = 1; attempt <= MAX_DB_COMMIT_ATTEMPTS; attempt++) {
+            String stageSuffix = runToken + "." + attempt;
+            File stagedDb = new File(dbDir, "MediaLibrary.sqlitedb.import." + stageSuffix);
+            File stagedWal = new File(stagedDb.getPath() + "-wal");
+            File stagedShm = new File(stagedDb.getPath() + "-shm");
             cleanupStagedDb(stagedDb, stagedWal, stagedShm);
+            try {
+                // Quiesce only this guest's media daemons before snapshotting.
+                stopMediaDaemons(home, liveDb);
+                DbSnapshot before = DbSnapshot.capture(liveDb, liveWal);
+
+                copyFile(liveDb, stagedDb);
+                if (liveWal.isFile() && liveWal.length() > 0) {
+                    copyFile(liveWal, stagedWal);
+                }
+
+                // Ensure the live DB/WAL did not change while copying the snapshot.
+                DbSnapshot afterCopy = DbSnapshot.capture(liveDb, liveWal);
+                if (!before.equals(afterCopy)) {
+                    Log.i(TAG, "music import: live DB changed during snapshot (attempt "
+                            + attempt + "/" + MAX_DB_COMMIT_ATTEMPTS + "), retrying");
+                    continue;
+                }
+
+                if (!backupDb.exists()) {
+                    saveCheckpointedBackup(stagedDb, stagedWal, backupDb, stageSuffix);
+                }
+
+                updateStagedDatabase(stagedDb, tracks);
+
+                // Re-quiesce this guest's daemons and verify no intervening edits occurred
+                // before swapping the staged DB into place.
+                stopMediaDaemons(home, liveDb);
+                DbSnapshot preSwap = DbSnapshot.capture(liveDb, liveWal);
+                if (!before.equals(preSwap)) {
+                    Log.i(TAG, "music import: live DB changed during update (attempt "
+                            + attempt + "/" + MAX_DB_COMMIT_ATTEMPTS + "), retrying");
+                    continue;
+                }
+
+                // Rename atomically before unlinking stale WAL/SHM so a rename failure cannot
+                // leave the previous live DB paired with a deleted WAL.
+                if (!stagedDb.renameTo(liveDb)) {
+                    throw new IOException("failed to replace MediaLibrary.sqlitedb");
+                }
+                dbCommitted.set(true);
+                try {
+                    liveWal.delete();
+                    liveShm.delete();
+                    chmodSafe(liveDb, 0600);
+                } catch (RuntimeException postErr) {
+                    Log.w(TAG, "music import: post-commit cleanup warning", postErr);
+                }
+                return;
+            } finally {
+                cleanupStagedDb(stagedDb, stagedWal, stagedShm);
+            }
         }
+        throw new IOException(
+                "Apple Music library changed during import; close Apple Music and retry");
     }
 
-    private static void saveCheckpointedBackup(File stagedDb, File stagedWal, File backupDb) {
-        File tmp = new File(backupDb.getPath() + ".tmp");
+    private static void saveCheckpointedBackup(File stagedDb, File stagedWal,
+                                               File backupDb, String suffix) {
+        File tmp = new File(backupDb.getPath() + ".tmp." + suffix);
         File tmpWal = new File(tmp.getPath() + "-wal");
         File tmpShm = new File(tmp.getPath() + "-shm");
         cleanupStagedDb(tmp, tmpWal, tmpShm);
@@ -331,9 +389,14 @@ final class MusicImporter {
             try (Cursor cp = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
                 cp.moveToFirst();
             }
+            String integrity = queryString(db, "PRAGMA integrity_check", "error");
             db.close();
             db = null;
-            if (tmp.renameTo(backupDb)) {
+            if (!"ok".equalsIgnoreCase(integrity)) {
+                Log.w(TAG, "music import: original backup integrity check failed: " + integrity);
+                return;
+            }
+            if (!backupDb.exists() && tmp.renameTo(backupDb)) {
                 chmodSafe(backupDb, 0600);
             }
         } catch (IOException | RuntimeException e) {
@@ -379,16 +442,27 @@ final class MusicImporter {
                 }
             }
 
-            Map<String, long[]> existingSortMap = new HashMap<>();
-            Set<Long> usedSortOrders = new HashSet<>();
-            usedSortOrders.add(0L);
-            try (Cursor c = db.rawQuery("SELECT name, name_order, name_section FROM sort_map", null)) {
+            List<MusicLibraryPlan.SortEntry> existingSortRows = new ArrayList<>();
+            try (Cursor c = db.rawQuery(
+                    "SELECT name, name_order, name_section, sort_key FROM sort_map", null)) {
                 while (c.moveToNext()) {
                     String name = c.getString(0);
                     long order = c.getLong(1);
-                    long section = c.getLong(2);
-                    usedSortOrders.add(order);
-                    if (name != null) existingSortMap.put(name, new long[] {order, section});
+                    int section = c.getInt(2);
+                    byte[] keyBytes;
+                    int colType = c.getType(3);
+                    if (colType == Cursor.FIELD_TYPE_BLOB) {
+                        keyBytes = c.getBlob(3);
+                    } else if (colType == Cursor.FIELD_TYPE_STRING) {
+                        String raw = c.getString(3);
+                        keyBytes = raw != null ? raw.getBytes(StandardCharsets.UTF_8) : new byte[0];
+                    } else {
+                        keyBytes = new byte[0];
+                    }
+                    if (name != null) {
+                        existingSortRows.add(new MusicLibraryPlan.SortEntry(
+                                name, order, section, keyBytes));
+                    }
                 }
             }
 
@@ -422,13 +496,27 @@ final class MusicImporter {
             long nowCf = MusicLibraryPlan.toAppleTime(System.currentTimeMillis() / 1000L);
             UnaryOperator<String> transliterator = createTransliterator();
 
+            Set<String> neededSortNames = new LinkedHashSet<>();
+            if (!hasDbInfo) neededSortNames.add("Library");
+            for (MusicLibraryPlan.TrackInfo tr : tracks) {
+                neededSortNames.add(tr.title);
+                neededSortNames.add(tr.artist);
+                neededSortNames.add(tr.albumArtist);
+                neededSortNames.add(tr.album);
+                neededSortNames.add(tr.genre);
+                if (!tr.composer.isEmpty()) neededSortNames.add(tr.composer);
+            }
+            MusicLibraryPlan.SortPlan sortPlan = MusicLibraryPlan.planSortMap(
+                    existingSortRows, neededSortNames, transliterator);
+
             db.beginTransaction();
             try {
+                applySortPlan(db, sortPlan);
+
                 if (!hasDbInfo) {
                     long dbPid = ids.next();
                     long primaryContPid = ids.next();
-                    long[] libSort = ensureSortEntry(db, "Library", existingSortMap,
-                            usedSortOrders, transliterator);
+                    long[] libSort = sortOrderOf(sortPlan, "Library");
                     ContentValues dbInfo = new ContentValues();
                     dbInfo.put("db_pid", dbPid);
                     dbInfo.put("primary_container_pid", primaryContPid);
@@ -472,20 +560,14 @@ final class MusicImporter {
                         db.insertWithOnConflict("base_location", null, bl, SQLiteDatabase.CONFLICT_REPLACE);
                     }
 
-                    long[] titleSort = ensureSortEntry(db, tr.title, existingSortMap,
-                            usedSortOrders, transliterator);
-                    long[] artistSort = ensureSortEntry(db, tr.artist, existingSortMap,
-                            usedSortOrders, transliterator);
-                    long[] albumArtistSort = ensureSortEntry(db, tr.albumArtist, existingSortMap,
-                            usedSortOrders, transliterator);
-                    long[] albumSort = ensureSortEntry(db, tr.album, existingSortMap,
-                            usedSortOrders, transliterator);
-                    long[] genreSort = ensureSortEntry(db, tr.genre, existingSortMap,
-                            usedSortOrders, transliterator);
+                    long[] titleSort = sortOrderOf(sortPlan, tr.title);
+                    long[] artistSort = sortOrderOf(sortPlan, tr.artist);
+                    long[] albumArtistSort = sortOrderOf(sortPlan, tr.albumArtist);
+                    long[] albumSort = sortOrderOf(sortPlan, tr.album);
+                    long[] genreSort = sortOrderOf(sortPlan, tr.genre);
                     long[] composerSort = tr.composer.isEmpty()
                             ? new long[] {0L, 27L}
-                            : ensureSortEntry(db, tr.composer, existingSortMap,
-                                    usedSortOrders, transliterator);
+                            : sortOrderOf(sortPlan, tr.composer);
 
                     long itemArtistPid = ensureItemArtist(db, tr.artist, itemPid,
                             existingItemArtists, ids, transliterator);
@@ -673,22 +755,77 @@ final class MusicImporter {
         }
     }
 
-    private static long[] ensureSortEntry(SQLiteDatabase db, String name,
-                                          Map<String, long[]> existing, Set<Long> usedOrders,
-                                          UnaryOperator<String> transliterator) {
-        long[] found = existing.get(name);
-        if (found != null) return found;
-        MusicLibraryPlan.SortEntry entry = MusicLibraryPlan.sortEntryFor(
-                name, transliterator, usedOrders);
-        ContentValues v = new ContentValues();
-        v.put("name", entry.name);
-        v.put("name_order", entry.nameOrder);
-        v.put("name_section", entry.nameSection);
-        v.put("sort_key", entry.sortKey);
-        db.insertOrThrow("sort_map", null, v);
-        long[] res = new long[] {entry.nameOrder, entry.nameSection};
-        existing.put(name, res);
-        return res;
+    private static long[] sortOrderOf(MusicLibraryPlan.SortPlan plan, String name) {
+        MusicLibraryPlan.SortEntry entry = plan.entries.get(name);
+        if (entry == null) {
+            throw new IllegalStateException("missing planned sort_map entry for " + name);
+        }
+        return new long[] {entry.nameOrder, entry.nameSection};
+    }
+
+    private static void applySortPlan(SQLiteDatabase db, MusicLibraryPlan.SortPlan plan) {
+        if (!plan.remappedOrders.isEmpty()) {
+            // Two-phase sort_map update avoids UNIQUE(name_order) collisions during rebalance.
+            for (int i = 0; i < plan.updatedExisting.size(); i++) {
+                ContentValues tmp = new ContentValues();
+                tmp.put("name_order", -(i + 1L));
+                db.update("sort_map", tmp, "name = ?",
+                        new String[] {plan.updatedExisting.get(i).name});
+            }
+            for (MusicLibraryPlan.SortEntry entry : plan.updatedExisting) {
+                ContentValues fin = new ContentValues();
+                fin.put("name_order", entry.nameOrder);
+                db.update("sort_map", fin, "name = ?", new String[] {entry.name});
+            }
+
+            db.execSQL("CREATE TEMP TABLE _idroid_sort_remap("
+                    + "old_order INTEGER PRIMARY KEY, new_order INTEGER NOT NULL)");
+            try {
+                for (Map.Entry<Long, Long> e : plan.remappedOrders.entrySet()) {
+                    ContentValues m = new ContentValues();
+                    m.put("old_order", e.getKey());
+                    m.put("new_order", e.getValue());
+                    db.insertOrThrow("_idroid_sort_remap", null, m);
+                }
+                String[][] refs = {
+                        {"item", "title_order"},
+                        {"item", "item_artist_order"},
+                        {"item", "series_name_order"},
+                        {"item", "album_order"},
+                        {"item", "album_artist_order"},
+                        {"item", "composer_order"},
+                        {"item", "genre_order"},
+                        {"item_search", "search_title"},
+                        {"item_search", "search_album"},
+                        {"item_search", "search_artist"},
+                        {"item_search", "search_composer"},
+                        {"item_search", "search_album_artist"},
+                        {"container", "name_order"},
+                        {"album_artist", "sort_order"},
+                        {"album_artist", "name_order"},
+                };
+                for (String[] ref : refs) {
+                    if (hasColumn(db, ref[0], ref[1])) {
+                        db.execSQL("UPDATE " + ref[0] + " SET " + ref[1]
+                                + " = (SELECT new_order FROM _idroid_sort_remap"
+                                + " WHERE old_order = " + ref[1] + ")"
+                                + " WHERE " + ref[1]
+                                + " IN (SELECT old_order FROM _idroid_sort_remap)");
+                    }
+                }
+            } finally {
+                db.execSQL("DROP TABLE IF EXISTS _idroid_sort_remap");
+            }
+        }
+
+        for (MusicLibraryPlan.SortEntry entry : plan.inserted) {
+            ContentValues v = new ContentValues();
+            v.put("name", entry.name);
+            v.put("name_order", entry.nameOrder);
+            v.put("name_section", entry.nameSection);
+            v.put("sort_key", entry.sortKey);
+            db.insertOrThrow("sort_map", null, v);
+        }
     }
 
     /** Returns positive existing PID, or negated newly inserted PID so caller logs revision. */
@@ -836,13 +973,17 @@ final class MusicImporter {
         return null;
     }
 
-    /** Stops iOS media/playback daemons owned by this app UID that may hold MediaLibrary open. */
-    private static void stopMediaDaemons(File liveDb) {
+    /**
+     * Stops iOS media/playback daemons belonging ONLY to the selected guest root ({@code home/root})
+     * or holding open descriptors to {@code liveDb} (or its WAL/SHM).
+     */
+    private static void stopMediaDaemons(File home, File liveDb) {
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = Process.myPid();
         int uid = Process.myUid();
-        String dbName = liveDb.getName();
+        String targetRoot = canonicalPathSafe(new File(home, "root"));
+        String targetDb = canonicalPathSafe(liveDb);
         List<Integer> killed = new ArrayList<>();
 
         for (File entry : entries) {
@@ -865,9 +1006,11 @@ final class MusicImporter {
             } catch (ErrnoException e) {
                 continue;
             }
+            String procRoot = readProcessGuestRoot(entry);
+            boolean sameGuest = targetRoot.equals(procRoot);
             String comm = readFirstLine(new File(entry, "comm"));
-            boolean match = MusicLibraryPlan.MEDIA_DAEMON_COMMS.contains(comm)
-                    || processHoldsFile(entry, dbName);
+            boolean match = (sameGuest && MusicLibraryPlan.MEDIA_DAEMON_COMMS.contains(comm))
+                    || processHoldsTargetDb(entry, targetDb);
             if (match) {
                 Process.killProcess(pid);
                 killed.add(pid);
@@ -883,18 +1026,165 @@ final class MusicImporter {
         }
     }
 
-    private static boolean processHoldsFile(File procDir, String needle) {
+    private static String readProcessGuestRoot(File procDir) {
+        byte[] cmdline = readBytesSafe(new File(procDir, "cmdline"));
+        if (cmdline == null || cmdline.length == 0) return "";
+        String cwd = null;
+        try {
+            cwd = Os.readlink(new File(procDir, "cwd").getPath());
+        } catch (ErrnoException e) {
+            // ignore; absolute --root does not need cwd
+        }
+        String rawRoot = MusicLibraryPlan.extractRootFromCmdline(cmdline, cwd);
+        return rawRoot != null ? canonicalPathSafe(new File(rawRoot)) : "";
+    }
+
+    private static boolean processHoldsTargetDb(File procDir, String targetDbCanonical) {
         File[] fds = new File(procDir, "fd").listFiles();
         if (fds == null) return false;
         for (File fd : fds) {
             try {
                 String target = Os.readlink(fd.getPath());
-                if (target.contains(needle)) return true;
+                String clean = MusicLibraryPlan.stripDeletedSuffix(target);
+                String canon = canonicalPathSafe(new File(clean));
+                if (MusicLibraryPlan.matchesTargetDbPath(canon, targetDbCanonical)) {
+                    return true;
+                }
             } catch (ErrnoException e) {
                 // fd closed meanwhile
             }
         }
         return false;
+    }
+
+    private static final class FileFingerprint {
+        static final FileFingerprint ABSENT = new FileFingerprint(false, 0L, 0L, 0L, 0L, "");
+        final boolean exists;
+        final long dev, ino, size, mtimeSec;
+        final String sha256;
+
+        FileFingerprint(boolean exists, long dev, long ino, long size, long mtimeSec, String sha256) {
+            this.exists = exists;
+            this.dev = dev;
+            this.ino = ino;
+            this.size = size;
+            this.mtimeSec = mtimeSec;
+            this.sha256 = sha256;
+        }
+
+        static FileFingerprint capture(File f) throws IOException {
+            if (!f.exists()) return ABSENT;
+            StructStat st;
+            try {
+                st = Os.stat(f.getPath());
+            } catch (ErrnoException e) {
+                if (!f.exists()) return ABSENT;
+                throw new IOException("stat failed for " + f.getName(), e);
+            }
+            String hash = sha256File(f);
+            return new FileFingerprint(true, st.st_dev, st.st_ino, st.st_size, st.st_mtime, hash);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof FileFingerprint)) return false;
+            FileFingerprint other = (FileFingerprint) o;
+            return exists == other.exists
+                    && dev == other.dev
+                    && ino == other.ino
+                    && size == other.size
+                    && mtimeSec == other.mtimeSec
+                    && Objects.equals(sha256, other.sha256);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(exists, dev, ino, size, mtimeSec, sha256);
+        }
+    }
+
+    private static final class DbSnapshot {
+        final FileFingerprint db;
+        final FileFingerprint wal;
+
+        DbSnapshot(FileFingerprint db, FileFingerprint wal) {
+            this.db = db;
+            this.wal = wal;
+        }
+
+        static DbSnapshot capture(File liveDb, File liveWal) throws IOException {
+            return new DbSnapshot(FileFingerprint.capture(liveDb), FileFingerprint.capture(liveWal));
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof DbSnapshot)) return false;
+            DbSnapshot other = (DbSnapshot) o;
+            return db.equals(other.db) && wal.equals(other.wal);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(db, wal);
+        }
+    }
+
+    private static void acquireLibraryLock(File lockDir, String token) throws IOException {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Files.createDirectory(lockDir.toPath());
+                File owner = new File(lockDir, "owner");
+                String line = "android:" + Process.myPid() + ":"
+                        + (System.currentTimeMillis() / 1000L) + ":" + token + "\n";
+                try (FileOutputStream out = new FileOutputStream(owner)) {
+                    out.write(line.getBytes(StandardCharsets.UTF_8));
+                }
+                return;
+            } catch (FileAlreadyExistsException e) {
+                if (attempt == 0 && isStaleLock(lockDir)) {
+                    FirmwareInstall.deleteTree(lockDir);
+                    continue;
+                }
+                throw new IOException("another music import is already in progress");
+            }
+        }
+        throw new IOException("another music import is already in progress");
+    }
+
+    private static boolean isStaleLock(File lockDir) {
+        File ownerFile = new File(lockDir, "owner");
+        String owner = readFirstLine(ownerFile);
+        if (owner.isEmpty()) {
+            long ageMs = System.currentTimeMillis() - lockDir.lastModified();
+            return ageMs > OWNERLESS_LOCK_STALE_MS;
+        }
+        String[] parts = owner.split(":");
+        if (parts.length >= 4 && "android".equals(parts[0])) {
+            try {
+                int pid = Integer.parseInt(parts[1]);
+                File proc = new File("/proc/" + pid);
+                if (!proc.exists()) return true;
+                return Os.stat(proc.getPath()).st_uid != Process.myUid();
+            } catch (NumberFormatException | ErrnoException e) {
+                return true;
+            }
+        }
+        if (parts.length >= 5 && "cli".equals(parts[0])) {
+            try {
+                long ts = Long.parseLong(parts[3]);
+                return (System.currentTimeMillis() / 1000L) - ts > CLI_LOCK_STALE_SECONDS;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static void releaseLibraryLock(File lockDir, String token) {
+        String owner = readFirstLine(new File(lockDir, "owner"));
+        if (owner.endsWith(":" + token)) {
+            FirmwareInstall.deleteTree(lockDir);
+        }
     }
 
     private static final class ProbeResult {
@@ -1200,13 +1490,58 @@ final class MusicImporter {
         }
     }
 
-    private static void deleteTree(File f) {
-        if (f == null || !f.exists()) return;
-        File[] children = f.listFiles();
-        if (children != null) {
-            for (File c : children) deleteTree(c);
+    private static String canonicalPathSafe(File f) {
+        try {
+            return f.getCanonicalPath();
+        } catch (IOException e) {
+            File parent = f.getParentFile();
+            if (parent != null) {
+                try {
+                    return new File(parent.getCanonicalFile(), f.getName()).getPath();
+                } catch (IOException ignored) {
+                    // fall through
+                }
+            }
+            return f.getAbsolutePath();
         }
-        f.delete();
+    }
+
+    private static byte[] readBytesSafe(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[4096];
+            int total = 0;
+            byte[] out = new byte[0];
+            for (int n; (n = in.read(buf)) > 0; ) {
+                out = Arrays.copyOf(out, total + n);
+                System.arraycopy(buf, 0, out, total, n);
+                total += n;
+            }
+            return out;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String sha256File(File f) throws IOException {
+        MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 unavailable", e);
+        }
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[65536];
+            for (int n; (n = in.read(buf)) > 0; ) {
+                md.update(buf, 0, n);
+            }
+        }
+        byte[] digest = md.digest();
+        StringBuilder hex = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            hex.append(Character.forDigit(b & 0xF, 16));
+        }
+        return hex.toString();
     }
 
     private static String readFirstLine(File f) {

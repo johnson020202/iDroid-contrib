@@ -2,11 +2,18 @@
 
 package dev.idroid.panel;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -55,6 +62,8 @@ final class MusicLibraryPlan {
 
     /** Starting floor for freshly allocated persistent / sync IDs, well above built-in IDs. */
     static final long INITIAL_ALLOC_ID = 100_000_000L;
+    /** Wide spacing step between newly assigned {@code sort_map.name_order} values (matching iOS). */
+    static final long SORT_ORDER_STEP = 1L << 32;
 
     /** Tables required before attempting an incremental MediaLibrary update. */
     static final List<String> REQUIRED_TABLES = Collections.unmodifiableList(Arrays.asList(
@@ -214,7 +223,23 @@ final class MusicLibraryPlan {
             this.name = name;
             this.nameOrder = nameOrder;
             this.nameSection = nameSection;
-            this.sortKey = sortKey;
+            this.sortKey = sortKey != null ? sortKey : new byte[0];
+        }
+    }
+
+    /** Result of planning {@code sort_map} insertions and any rebalance remaps. */
+    static final class SortPlan {
+        final Map<String, SortEntry> entries;
+        final List<SortEntry> inserted;
+        final List<SortEntry> updatedExisting;
+        final Map<Long, Long> remappedOrders;
+
+        SortPlan(Map<String, SortEntry> entries, List<SortEntry> inserted,
+                 List<SortEntry> updatedExisting, Map<Long, Long> remappedOrders) {
+            this.entries = entries;
+            this.inserted = inserted;
+            this.updatedExisting = updatedExisting;
+            this.remappedOrders = remappedOrders;
         }
     }
 
@@ -391,23 +416,242 @@ final class MusicLibraryPlan {
     }
 
     /**
-     * Builds a deterministic, collision-free {@code sort_map} entry for {@code name}.
+     * Plans {@code sort_map} entries for {@code requestedNames} against {@code existingRows},
+     * preserving exact full-key UTF-8 alphabetical ordering across incremental batches even when
+     * titles share arbitrarily long prefixes.
      *
-     * <p>The {@code name_order} packs {@code (section << 48) | prefix48} into a positive 64-bit
-     * integer so tracks added in separate incremental batches remain ordered A–Z then {@code #}
-     * without rewriting earlier {@code sort_map} rows.
+     * <p>In the common case new names are spaced strictly between their neighboring existing
+     * {@code name_order} values without touching existing rows. When existing rows are out of
+     * order or a gap has no integer room left, all non-empty entries are rebalanced at
+     * {@link #SORT_ORDER_STEP} spacing and the old-to-new order remaps are returned so the caller
+     * can update all order-referencing columns consistently.
      */
-    static SortEntry sortEntryFor(String name, UnaryOperator<String> transliterator,
-                                  Set<Long> usedOrders) {
-        String key = normalizeSortKey(name, transliterator);
-        int section = sectionForSortKey(key);
-        long order = packSortOrder(section, key);
-        while (order <= 0L || usedOrders.contains(order)) {
-            order++;
+    static SortPlan planSortMap(Collection<SortEntry> existingRows,
+                                Collection<String> requestedNames,
+                                UnaryOperator<String> transliterator) {
+        Map<String, SortEntry> existingByName = new HashMap<>();
+        if (existingRows != null) {
+            for (SortEntry row : existingRows) {
+                existingByName.put(row.name, row);
+            }
         }
-        usedOrders.add(order);
-        byte[] keyBytes = (key + "\0").getBytes(StandardCharsets.UTF_8);
-        return new SortEntry(name, order, section, keyBytes);
+
+        Map<String, SortEntry> entries = new HashMap<>();
+        List<SortEntry> inserted = new ArrayList<>();
+        List<SortEntry> updatedExisting = new ArrayList<>();
+        Map<Long, Long> remappedOrders = new LinkedHashMap<>();
+
+        boolean needEmpty = false;
+        Set<String> newNonEmpty = new LinkedHashSet<>();
+        if (requestedNames != null) {
+            for (String rawName : requestedNames) {
+                String name = rawName != null ? rawName : "";
+                if (name.isEmpty()) {
+                    needEmpty = true;
+                } else if (!existingByName.containsKey(name)) {
+                    newNonEmpty.add(name);
+                }
+            }
+        }
+
+        SortEntry existingEmpty = existingByName.get("");
+        if (existingEmpty != null) {
+            entries.put("", existingEmpty);
+        } else if (needEmpty) {
+            SortEntry empty = new SortEntry("", 0L, SECTION_SYMBOL, new byte[0]);
+            entries.put("", empty);
+            inserted.add(empty);
+        }
+
+        final class Candidate {
+            final String name;
+            final long existingOrder;
+            final int section;
+            final byte[] sortKey;
+            final byte[] nameUtf8;
+            final boolean isExisting;
+
+            Candidate(String name, long existingOrder, int section, byte[] sortKey,
+                      boolean isExisting) {
+                this.name = name;
+                this.existingOrder = existingOrder;
+                this.section = section;
+                this.sortKey = sortKey != null ? sortKey : new byte[0];
+                this.nameUtf8 = name.getBytes(StandardCharsets.UTF_8);
+                this.isExisting = isExisting;
+            }
+        }
+
+        List<Candidate> all = new ArrayList<>();
+        for (SortEntry row : existingByName.values()) {
+            if (row.name.isEmpty()) continue;
+            all.add(new Candidate(row.name, row.nameOrder, row.nameSection, row.sortKey, true));
+        }
+        for (String name : newNonEmpty) {
+            String key = normalizeSortKey(name, transliterator);
+            int sec = sectionForSortKey(key);
+            byte[] keyBytes = (key + "\0").getBytes(StandardCharsets.UTF_8);
+            all.add(new Candidate(name, -1L, sec, keyBytes, false));
+        }
+
+        all.sort(new Comparator<Candidate>() {
+            @Override
+            public int compare(Candidate a, Candidate b) {
+                int c = Integer.compare(a.section, b.section);
+                if (c != 0) return c;
+                c = compareUnsignedBytes(a.sortKey, b.sortKey);
+                if (c != 0) return c;
+                return compareUnsignedBytes(a.nameUtf8, b.nameUtf8);
+            }
+        });
+
+        boolean needsRebalance = false;
+        long prevExistingOrder = 0L;
+        for (Candidate c : all) {
+            if (c.isExisting) {
+                if (c.existingOrder <= 0L || c.existingOrder <= prevExistingOrder) {
+                    needsRebalance = true;
+                    break;
+                }
+                prevExistingOrder = c.existingOrder;
+            }
+        }
+
+        if (!needsRebalance) {
+            int i = 0;
+            while (i < all.size()) {
+                if (all.get(i).isExisting) {
+                    i++;
+                    continue;
+                }
+                int start = i;
+                while (i < all.size() && !all.get(i).isExisting) i++;
+                int count = i - start;
+                long lo = start == 0 ? 0L : all.get(start - 1).existingOrder;
+                if (i < all.size()) {
+                    long hi = all.get(i).existingOrder;
+                    if (hi - lo <= count) {
+                        needsRebalance = true;
+                        break;
+                    }
+                } else {
+                    if (count > (Long.MAX_VALUE - lo) / SORT_ORDER_STEP) {
+                        needsRebalance = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (needsRebalance) {
+            for (int i = 0; i < all.size(); i++) {
+                Candidate c = all.get(i);
+                long newOrder = (i + 1L) * SORT_ORDER_STEP;
+                SortEntry entry = new SortEntry(c.name, newOrder, c.section, c.sortKey);
+                entries.put(c.name, entry);
+                if (c.isExisting) {
+                    if (c.existingOrder != newOrder) {
+                        remappedOrders.put(c.existingOrder, newOrder);
+                        updatedExisting.add(entry);
+                    }
+                } else {
+                    inserted.add(entry);
+                }
+            }
+        } else {
+            int i = 0;
+            while (i < all.size()) {
+                Candidate cur = all.get(i);
+                if (cur.isExisting) {
+                    entries.put(cur.name, existingByName.get(cur.name));
+                    i++;
+                    continue;
+                }
+                int start = i;
+                while (i < all.size() && !all.get(i).isExisting) i++;
+                int count = i - start;
+                long lo = start == 0 ? 0L : all.get(start - 1).existingOrder;
+                if (i < all.size()) {
+                    long hi = all.get(i).existingOrder;
+                    BigInteger gap = BigInteger.valueOf(hi).subtract(BigInteger.valueOf(lo));
+                    BigInteger denom = BigInteger.valueOf(count + 1L);
+                    for (int k = 1; k <= count; k++) {
+                        Candidate c = all.get(start + k - 1);
+                        long order = lo + gap.multiply(BigInteger.valueOf(k))
+                                .divide(denom).longValueExact();
+                        SortEntry entry = new SortEntry(c.name, order, c.section, c.sortKey);
+                        entries.put(c.name, entry);
+                        inserted.add(entry);
+                    }
+                } else {
+                    for (int k = 1; k <= count; k++) {
+                        Candidate c = all.get(start + k - 1);
+                        long order = lo + k * SORT_ORDER_STEP;
+                        SortEntry entry = new SortEntry(c.name, order, c.section, c.sortKey);
+                        entries.put(c.name, entry);
+                        inserted.add(entry);
+                    }
+                }
+            }
+        }
+
+        return new SortPlan(entries, inserted, updatedExisting, remappedOrders);
+    }
+
+    /**
+     * Extracts the guest {@code --root} path from a NUL-separated {@code /proc/<pid>/cmdline}
+     * payload, resolving a relative argument against {@code cwd} when available.
+     */
+    static String extractRootFromCmdline(byte[] cmdline, String cwd) {
+        if (cmdline == null || cmdline.length == 0) return null;
+        List<String> tokens = new ArrayList<>();
+        int start = 0;
+        for (int i = 0; i <= cmdline.length; i++) {
+            if (i == cmdline.length || cmdline[i] == 0) {
+                if (i > start) {
+                    tokens.add(new String(cmdline, start, i - start, StandardCharsets.UTF_8));
+                }
+                start = i + 1;
+            }
+        }
+        for (int i = 0; i + 1 < tokens.size(); i++) {
+            if ("--root".equals(tokens.get(i))) {
+                String val = tokens.get(i + 1);
+                if (val.isEmpty()) return null;
+                if (val.startsWith("/")) return val;
+                if (cwd != null && !cwd.isEmpty()) {
+                    return cwd.endsWith("/") ? cwd + val : cwd + "/" + val;
+                }
+                return val;
+            }
+        }
+        return null;
+    }
+
+    /** Returns whether a canonicalized FD target points to {@code canonicalDbPath} or its WAL/SHM. */
+    static boolean matchesTargetDbPath(String canonicalFdTarget, String canonicalDbPath) {
+        if (canonicalFdTarget == null || canonicalDbPath == null || canonicalDbPath.isEmpty()) {
+            return false;
+        }
+        String clean = stripDeletedSuffix(canonicalFdTarget);
+        return clean.equals(canonicalDbPath)
+                || clean.equals(canonicalDbPath + "-wal")
+                || clean.equals(canonicalDbPath + "-shm");
+    }
+
+    static String stripDeletedSuffix(String path) {
+        if (path == null) return "";
+        String suffix = " (deleted)";
+        return path.endsWith(suffix) ? path.substring(0, path.length() - suffix.length()) : path;
+    }
+
+    private static int compareUnsignedBytes(byte[] a, byte[] b) {
+        int len = Math.min(a.length, b.length);
+        for (int i = 0; i < len; i++) {
+            int diff = (a[i] & 0xFF) - (b[i] & 0xFF);
+            if (diff != 0) return diff;
+        }
+        return Integer.compare(a.length, b.length);
     }
 
     /** Returns NUL-terminated UTF-8 grouping key bytes for artist/album/composer/genre rows. */
@@ -458,17 +702,6 @@ final class MusicLibraryPlan {
             if (c >= '0' && c <= '9') return SECTION_SYMBOL;
         }
         return SECTION_SYMBOL;
-    }
-
-    private static long packSortOrder(int section, String key) {
-        byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
-        long prefix = 0L;
-        for (int i = 0; i < 6; i++) {
-            long b = i < bytes.length ? (bytes[i] & 0xFFL) : 0L;
-            prefix = (prefix << 8) | b;
-        }
-        long packed = (((long) (section & 0x3F)) << 48) | prefix;
-        return packed <= 0L ? 1L : packed;
     }
 
     private static String cleanText(String s) {

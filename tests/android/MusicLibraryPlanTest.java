@@ -1,22 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 
 public final class MusicLibraryPlanTest {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        testSharedFixtures();
         testFormatDetection();
         testSqliteVersionCheck();
         testBaseLocationAllocation();
         testDeviceFileNameGeneration();
         testMetadataParsing();
-        testSortEntriesAndCollisionAvoidance();
+        testSortPlanIncrementalAndPrefixCollision();
+        testSortPlanRebalanceWhenGapFull();
+        testCmdlineRootAndDbPathMatching();
         testIdAllocator();
         testAppleEpoch();
         System.out.println("MusicLibraryPlanTest: OK");
@@ -24,6 +35,79 @@ public final class MusicLibraryPlanTest {
 
     private static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError(msg);
+    }
+
+    private static String codecToExtractorMime(String codec) {
+        if ("alac".equals(codec)) return "audio/alac";
+        if ("aac".equals(codec)) return "audio/mp4a-latm";
+        if ("mp3".equals(codec)) return "audio/mpeg";
+        if ("flac".equals(codec)) return "audio/flac";
+        if ("opus".equals(codec)) return "audio/opus";
+        if (codec.startsWith("pcm_")) return "audio/raw";
+        return "audio/" + codec;
+    }
+
+    private static String containerToMime(String container) {
+        if (container.contains("m4a") || container.contains("mp4")) return "audio/mp4";
+        if ("mp3".equals(container)) return "audio/mpeg";
+        if ("wav".equals(container)) return "audio/wav";
+        if ("aiff".equals(container)) return "audio/aiff";
+        if ("flac".equals(container)) return "audio/flac";
+        if ("aac".equals(container)) return "audio/aac";
+        if ("ogg".equals(container)) return "audio/ogg";
+        return null;
+    }
+
+    private static void testSharedFixtures() throws IOException {
+        File fixture = new File("tests/fixtures/music_import_cases.tsv");
+        check(fixture.isFile(), "shared fixture missing: " + fixture.getAbsolutePath());
+        int count = 0;
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(new FileInputStream(fixture), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                String[] parts = line.split("\t", -1);
+                String kind = parts[0];
+                count++;
+                if ("format".equals(kind)) {
+                    MusicLibraryPlan.Format got = MusicLibraryPlan.Format.detect(
+                            parts[1], codecToExtractorMime(parts[2]), containerToMime(parts[3]));
+                    if ("REJECT".equals(parts[4])) {
+                        check(got == null, "fixture expected REJECT for " + parts[1] + ", got " + got);
+                    } else {
+                        check(got != null && parts[4].equals(got.name()),
+                                "fixture format " + parts[1] + ": expected " + parts[4] + ", got " + got);
+                    }
+                } else if ("track".equals(kind)) {
+                    int[] got = MusicLibraryPlan.parseTrackOrDisc(parts[1]);
+                    int expNum = Integer.parseInt(parts[2]);
+                    int expTot = Integer.parseInt(parts[3]);
+                    check(got[0] == expNum && got[1] == expTot,
+                            "fixture track " + parts[1] + ": got " + Arrays.toString(got));
+                } else if ("year".equals(kind)) {
+                    int got = MusicLibraryPlan.parseYear(parts[1]);
+                    int exp = Integer.parseInt(parts[2]);
+                    check(got == exp, "fixture year " + parts[1] + ": expected " + exp + ", got " + got);
+                } else if ("sortkey".equals(kind)) {
+                    String key = MusicLibraryPlan.normalizeSortKey(parts[1], null);
+                    int sec = MusicLibraryPlan.sectionForSortKey(key);
+                    check(parts[2].equals(key),
+                            "fixture sortkey " + parts[1] + ": expected '" + parts[2] + "', got '" + key + "'");
+                    check(sec == Integer.parseInt(parts[3]),
+                            "fixture section " + parts[1] + ": expected " + parts[3] + ", got " + sec);
+                } else if ("cmdline_root".equals(kind)) {
+                    byte[] raw = parts[1].replace('|', '\0').getBytes(StandardCharsets.UTF_8);
+                    String got = MusicLibraryPlan.extractRootFromCmdline(raw, parts[2]);
+                    String exp = parts[3].isEmpty() ? null : parts[3];
+                    check(exp == null ? got == null : exp.equals(got),
+                            "fixture cmdline_root: expected " + exp + ", got " + got);
+                } else {
+                    throw new AssertionError("unknown fixture row kind: " + kind);
+                }
+            }
+        }
+        check(count >= 20, "expected >= 20 shared fixture vectors, ran " + count);
     }
 
     private static void testFormatDetection() {
@@ -110,18 +194,6 @@ public final class MusicLibraryPlanTest {
                 "title fallback to stem");
         check("Unknown Track".equals(MusicLibraryPlan.normalizeTitle(null, "")), "empty fallback");
 
-        int[] tr = MusicLibraryPlan.parseTrackOrDisc("03/12");
-        check(tr[0] == 3 && tr[1] == 12, "track 3/12");
-        int[] single = MusicLibraryPlan.parseTrackOrDisc("7");
-        check(single[0] == 7 && single[1] == 0, "track 7");
-        int[] bad = MusicLibraryPlan.parseTrackOrDisc("abc");
-        check(bad[0] == 0 && bad[1] == 0, "invalid track");
-
-        check(MusicLibraryPlan.parseYear("2000") == 2000, "year 2000");
-        check(MusicLibraryPlan.parseYear("2004-08-03") == 2004, "ISO date year");
-        check(MusicLibraryPlan.parseYear("99") == 0, "short year");
-        check(MusicLibraryPlan.parseYear("not-a-year") == 0, "non-numeric year");
-
         check(MusicLibraryPlan.computeDurationSamples(257973.696, 44100) == 11376640L,
                 "ALAC sample count");
         check(MusicLibraryPlan.computeBitrateKbps(1358807L, 0L, 0.0) == 1359, "kbps from bps");
@@ -129,33 +201,84 @@ public final class MusicLibraryPlanTest {
                 "kbps from size/duration");
     }
 
-    private static void testSortEntriesAndCollisionAvoidance() {
+    private static void testSortPlanIncrementalAndPrefixCollision() {
         // Seed with existing built-in Playback History sort_map entries.
-        Set<Long> usedOrders = new HashSet<>(Arrays.asList(0L, 4294967296L));
-        MusicLibraryPlan.SortEntry alpha = MusicLibraryPlan.sortEntryFor("Alpha", null, usedOrders);
-        MusicLibraryPlan.SortEntry cafe = MusicLibraryPlan.sortEntryFor("Café", null, usedOrders);
-        MusicLibraryPlan.SortEntry jay = MusicLibraryPlan.sortEntryFor("Jay", null, usedOrders);
-        MusicLibraryPlan.SortEntry num = MusicLibraryPlan.sortEntryFor("12新作", null, usedOrders);
+        List<MusicLibraryPlan.SortEntry> existing = new ArrayList<>();
+        existing.add(new MusicLibraryPlan.SortEntry("", 0L, 27, new byte[0]));
+        existing.add(new MusicLibraryPlan.SortEntry(
+                "Playback History", 4294967296L, 15, "play\0".getBytes(StandardCharsets.UTF_8)));
 
-        check(alpha.nameSection == 0, "Alpha section A=0");
-        check(cafe.nameSection == 2, "Cafe section C=2");
-        check(jay.nameSection == 9, "Jay section J=9");
-        check(num.nameSection == 27, "digits section #=27");
-        check(alpha.nameOrder < cafe.nameOrder && cafe.nameOrder < jay.nameOrder
-                && jay.nameOrder < num.nameOrder, "monotonic cross-batch sort orders");
-        check(cafe.sortKey[cafe.sortKey.length - 1] == 0, "NUL-terminated sort_key");
-        check("cafe\0".equals(new String(cafe.sortKey, StandardCharsets.UTF_8)),
+        // Batch 1: import "Summer Z" first (shares >6-byte prefix "summer " with batch 2).
+        MusicLibraryPlan.SortPlan p1 = MusicLibraryPlan.planSortMap(
+                existing, Arrays.asList("Summer Z", "Café", "12新作"), null);
+        check(p1.remappedOrders.isEmpty(), "batch 1 should not require rebalance");
+        check(p1.entries.get("Café").nameSection == 2, "Cafe section C=2");
+        check(p1.entries.get("12新作").nameSection == 27, "digits section #=27");
+        check("cafe\0".equals(new String(p1.entries.get("Café").sortKey, StandardCharsets.UTF_8)),
                 "diacritics stripped in sort_key");
+        existing.addAll(p1.inserted);
 
-        // Duplicate normalized keys must still receive distinct name_order values.
-        MusicLibraryPlan.SortEntry alphaDup = MusicLibraryPlan.sortEntryFor("ALPHA", null, usedOrders);
-        check(alphaDup.nameOrder != alpha.nameOrder && alphaDup.nameOrder > 0,
-                "distinct name_order on collision");
+        // Batch 2 (reverse order, shared 6-byte prefix): "Summer A" imported AFTER "Summer Z".
+        MusicLibraryPlan.SortPlan p2 = MusicLibraryPlan.planSortMap(
+                existing, Arrays.asList("Summer A", "Alpha", "ALPHA"), null);
+        check(p2.remappedOrders.isEmpty(), "batch 2 fits cleanly between neighbors without rebalance");
+        long summerA = p2.entries.get("Summer A").nameOrder;
+        long summerZ = p2.entries.get("Summer Z").nameOrder;
+        check(summerA < summerZ,
+                "Summer A (" + summerA + ") must sort strictly before Summer Z (" + summerZ + ")");
+        check(p2.entries.get("Alpha").nameOrder != p2.entries.get("ALPHA").nameOrder,
+                "distinct name_order for same normalized key");
+        existing.addAll(p2.inserted);
+
+        // Batch 3: insert additional shared-prefix titles between Summer A and Summer Z.
+        MusicLibraryPlan.SortPlan p3 = MusicLibraryPlan.planSortMap(
+                existing, Arrays.asList("Summer M", "Summer A1", "Summer A0"), null);
+        check(p3.remappedOrders.isEmpty(), "batch 3 fits cleanly without rebalance");
+        long a = p3.entries.get("Summer A").nameOrder;
+        long a0 = p3.entries.get("Summer A0").nameOrder;
+        long a1 = p3.entries.get("Summer A1").nameOrder;
+        long m = p3.entries.get("Summer M").nameOrder;
+        long z = p3.entries.get("Summer Z").nameOrder;
+        check(a < a0 && a0 < a1 && a1 < m && m < z,
+                "exact alphabetical order preserved for shared 6+ byte prefix");
 
         // Transliterator hook maps CJK titles into A-Z sections.
-        MusicLibraryPlan.SortEntry xingqing = MusicLibraryPlan.sortEntryFor(
-                "星晴", s -> "xing qing", usedOrders);
-        check(xingqing.nameSection == 23, "xing qing section X=23");
+        MusicLibraryPlan.SortPlan p4 = MusicLibraryPlan.planSortMap(
+                Collections.<MusicLibraryPlan.SortEntry>emptyList(),
+                Collections.singletonList("星晴"),
+                s -> "xing qing");
+        check(p4.entries.get("星晴").nameSection == 23, "xing qing section X=23");
+    }
+
+    private static void testSortPlanRebalanceWhenGapFull() {
+        // Two existing entries with zero integer gap (100 and 101) force a clean rebalance.
+        List<MusicLibraryPlan.SortEntry> dense = Arrays.asList(
+                new MusicLibraryPlan.SortEntry("", 0L, 27, new byte[0]),
+                new MusicLibraryPlan.SortEntry("Summer A", 100L, 18, "summer a\0".getBytes(StandardCharsets.UTF_8)),
+                new MusicLibraryPlan.SortEntry("Summer Z", 101L, 18, "summer z\0".getBytes(StandardCharsets.UTF_8)));
+        MusicLibraryPlan.SortPlan plan = MusicLibraryPlan.planSortMap(
+                dense, Collections.singletonList("Summer M"), null);
+        check(!plan.remappedOrders.isEmpty(), "dense gap must trigger rebalance");
+        check(plan.remappedOrders.containsKey(100L) && plan.remappedOrders.containsKey(101L),
+                "existing orders remapped");
+        long a = plan.entries.get("Summer A").nameOrder;
+        long m = plan.entries.get("Summer M").nameOrder;
+        long z = plan.entries.get("Summer Z").nameOrder;
+        check(a == MusicLibraryPlan.SORT_ORDER_STEP, "rebalanced first entry at 1*STEP");
+        check(m == 2L * MusicLibraryPlan.SORT_ORDER_STEP, "rebalanced middle entry at 2*STEP");
+        check(z == 3L * MusicLibraryPlan.SORT_ORDER_STEP, "rebalanced last entry at 3*STEP");
+        check(plan.entries.get("").nameOrder == 0L, "empty sort_map entry stays pinned at 0");
+    }
+
+    private static void testCmdlineRootAndDbPathMatching() {
+        String phoneDb = "/data/user/0/dev.idroid.panel/files/root/private/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb";
+        String padDb = "/data/user/0/dev.idroid.panel/files/pad/root/private/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb";
+
+        check(MusicLibraryPlan.matchesTargetDbPath(phoneDb, phoneDb), "exact DB match");
+        check(MusicLibraryPlan.matchesTargetDbPath(phoneDb + "-wal", phoneDb), "WAL match");
+        check(MusicLibraryPlan.matchesTargetDbPath(phoneDb + "-shm (deleted)", phoneDb), "deleted SHM match");
+        check(!MusicLibraryPlan.matchesTargetDbPath(padDb, phoneDb), "pad DB must not match phone DB");
+        check(!MusicLibraryPlan.matchesTargetDbPath(phoneDb + ".bak", phoneDb), "backup must not match live DB");
     }
 
     private static void testIdAllocator() {

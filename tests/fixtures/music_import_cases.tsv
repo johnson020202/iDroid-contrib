@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Shared test vectors consumed by both tests/android/MusicLibraryPlanTest.java
+# and tests/host/test_import_music.py to keep Java and Python rules in lockstep.
+#
+# Columns are tab-separated:
+#   format       <filename> <codec_or_mime> <container_fmt> <expected_format_or_REJECT>
+#   track        <raw> <expected_num> <expected_total>
+#   year         <raw> <expected_year>
+#   sortkey      <raw> <expected_key> <expected_section>
+#   cmdline_root <pipe_separated_argv> <cwd> <expected_root_or_EMPTY>
+
+format	song.m4a	alac	mov,mp4,m4a	ALAC
+format	song.m4a	aac	mov,mp4,m4a	AAC
+format	song.mp3	mp3	mp3	MP3
+format	song.wav	pcm_s16le	wav	WAV
+format	song.aiff	pcm_s16be	aiff	AIFF
+format	song.flac	flac	flac	FLAC
+format	drm.m4p	aac	mov,mp4,m4a	REJECT
+format	drm.m4a	drms	mov,mp4,m4a	REJECT
+format	raw.aac	aac	aac	REJECT
+format	opus.ogg	opus	ogg	REJECT
+format	clip.wma	wmav2	asf	REJECT
+
+track	3/12	3	12
+track	7	7	0
+track	02/09	2	9
+track		0	0
+track	bad/10	0	10
+
+year	2001-09-14	2001
+year	1999	1999
+year	99	0
+year	abcd	0
+
+sortkey	Café  Del Mar	cafe del mar	2
+sortkey	  Summer Z	summer z	18
+sortkey	Summer A	summer a	18
+sortkey	1999	1999	27
+sortkey	#1 Hit	#1 hit	27
+
+cmdline_root	/data/app/libikernel.so|--root|/data/user/0/dev.idroid.panel/files/root|/sbin/launchd	/data/user/0/dev.idroid.panel/files	/data/user/0/dev.idroid.panel/files/root
+cmdline_root	/data/app/libikernel.so|--root|/data/user/0/dev.idroid.panel/files/pad/root|/sbin/launchd	/data/user/0/dev.idroid.panel/files/pad	/data/user/0/dev.idroid.panel/files/pad/root
+cmdline_root	/data/app/libikernel.so|--root|root|/sbin/launchd	/data/user/0/dev.idroid.panel/files/pad	/data/user/0/dev.idroid.panel/files/pad/root
+cmdline_root	/data/app/libikernel.so|--panel-port|27042	/data/user/0/dev.idroid.panel/files	

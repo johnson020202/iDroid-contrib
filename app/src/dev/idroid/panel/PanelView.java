@@ -415,8 +415,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
-    /** A new boot: the failure the last one ended with goes. */
-    void clearFailure() {
+    /** A reconnect keeps the current frame baseline unless a failure was covering the panel. */
+    void clearFailure(boolean reset) {
+        if (!reset && !failed) return;
         layerFramesAtBoot = DisplayLink.frames();
         requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
         failed = false;

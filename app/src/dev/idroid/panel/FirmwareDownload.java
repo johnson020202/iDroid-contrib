@@ -150,17 +150,24 @@ final class FirmwareDownload {
         return n;
     }
 
+    private static boolean complete(File f, long size) {
+        return f.isFile() && f.length() == size;
+    }
+
     static boolean downloaded(Context c) {
-        for (String m : Device.current(c).members) if (!file(c, m).exists()) return false;
+        Device d = Device.current(c);
+        for (int i = 0; i < d.members.length; i++)
+            if (!complete(file(c, d.members[i]), d.fileSizes[i])) return false;
         return true;
     }
 
     /** How much is on the device: what the guide shows before a download starts again. */
     static long have(Context c) {
         long n = 0;
-        for (String m : Device.current(c).members) {
-            long size = sizeOf(c, m);
-            n += file(c, m).exists() ? size : bytes(chunksGot(c, m, size));
+        Device d = Device.current(c);
+        for (int i = 0; i < d.members.length; i++) {
+            String m = d.members[i];
+            n += complete(file(c, m), d.fileSizes[i]) ? d.sizes[i] : bytes(chunksGot(c, m, d.sizes[i]));
         }
         return n;
     }
@@ -182,12 +189,6 @@ final class FirmwareDownload {
             }
         }
         return deleted;
-    }
-
-    private static long sizeOf(Context c, String member) {
-        Device d = Device.current(c);
-        for (int i = 0; i < d.members.length; i++) if (d.members[i].equals(member)) return d.sizes[i];
-        throw new IllegalArgumentException(member);
     }
 
     /** Ends the download where it is (from any thread); run() returns with PAUSED. */
@@ -225,7 +226,6 @@ final class FirmwareDownload {
         status.error = null;
         status.noSpace = false;
         status.speed = 0;
-        status.done = have(context);
         int wait = 2;
         while (true) {
             status.phase = Phase.CONNECTING;
@@ -234,7 +234,10 @@ final class FirmwareDownload {
                 dir(context).mkdirs();
                 List<Member> plan = plan();
                 for (Member m : plan) {
-                    if (file(context, m.name).exists()) continue;
+                    File whole = file(context, m.name);
+                    if (complete(whole, m.size)) continue;
+                    if (whole.exists() && !whole.isFile())
+                        throw new Failed("not a file: " + whole, false);
                     fetch(m);
                     wait = 2;
                 }
@@ -346,7 +349,8 @@ final class FirmwareDownload {
             }
             for (int i = 0; i < device.members.length; i++)
                 if (device.members[i].equals(m.name)) {
-                    if (m.compressedSize != device.sizes[i] || (m.method != 0 && m.method != 8))
+                    if (m.compressedSize != device.sizes[i] || m.size != device.fileSizes[i]
+                            || (m.method != 0 && m.method != 8))
                         throw new Failed(m.name + " is not as expected", false);
                     plan.add(m);
                 }

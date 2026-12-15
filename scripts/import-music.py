@@ -1664,11 +1664,15 @@ def acquire_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> N
         )
 
 
-def refresh_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> bool:
+def refresh_remote_lock(
+    runner: AdbRunner,
+    itunes_dir: str,
+    run_token: str,
+    lease_lock: Optional[threading.Lock] = None,
+) -> bool:
     """Refresh the device-clock lease timestamp if and only if we still own the lock."""
     lock_dir = f"{itunes_dir}/{LOCK_DIR_NAME}"
     q_owner = shlex.quote(f"{lock_dir}/owner")
-    q_owner_tmp = shlex.quote(f"{lock_dir}/owner.tmp.{run_token}")
     q_home = shlex.quote(runner.home_dir)
     q_prefix = shlex.quote(_cli_lock_prefix())
     q_token = shlex.quote(run_token)
@@ -1677,14 +1681,23 @@ def refresh_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> b
         if runner.mode == "su"
         else "true"
     )
-    script = (
-        f"cur=$(cat {q_owner} 2>/dev/null || true); "
-        f"case \"$cur\" in *:{run_token}) ;; *) exit 1 ;; esac; "
-        "now=$(date +%s 2>/dev/null || echo 0); "
-        f"printf '%s:%s:%s\\n' {q_prefix} \"$now\" {q_token} > {q_owner_tmp} && "
-        f"mv {q_owner_tmp} {q_owner} && {chown_cmd}"
-    )
-    return runner.shell(script, check=False).returncode == 0
+
+    def _do_refresh() -> bool:
+        nonce = uuid.uuid4().hex[:8]
+        q_owner_tmp = shlex.quote(f"{lock_dir}/owner.tmp.{run_token}.{nonce}")
+        script = (
+            f"cur=$(cat {q_owner} 2>/dev/null || true); "
+            f"case \"$cur\" in *:{run_token}) ;; *) exit 1 ;; esac; "
+            "now=$(date +%s 2>/dev/null || echo 0); "
+            f"printf '%s:%s:%s\\n' {q_prefix} \"$now\" {q_token} > {q_owner_tmp} && "
+            f"mv {q_owner_tmp} {q_owner} && {chown_cmd}"
+        )
+        return runner.shell(script, check=False).returncode == 0
+
+    if lease_lock is not None:
+        with lease_lock:
+            return _do_refresh()
+    return _do_refresh()
 
 
 def release_remote_lock(runner: AdbRunner, itunes_dir: str, run_token: str) -> None:
@@ -1706,11 +1719,13 @@ class _LockLeaseHeartbeat:
         runner: AdbRunner,
         itunes_dir: str,
         run_token: str,
+        lease_lock: threading.Lock,
         interval_seconds: float = LOCK_LEASE_REFRESH_SECONDS,
     ):
         self._runner = runner
         self._itunes_dir = itunes_dir
         self._run_token = run_token
+        self._lease_lock = lease_lock
         self._interval = interval_seconds
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="idroid-lock-lease", daemon=True)
@@ -1725,7 +1740,9 @@ class _LockLeaseHeartbeat:
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
             try:
-                if not refresh_remote_lock(self._runner, self._itunes_dir, self._run_token):
+                if not refresh_remote_lock(
+                    self._runner, self._itunes_dir, self._run_token, self._lease_lock
+                ):
                     return
             except Exception:
                 # Transient transport hiccup; ownership is re-verified before DB commit.
@@ -1739,6 +1756,7 @@ def sync_database_with_runner(
     playlist_name: Optional[str],
     run_token: str,
     commit_state: Dict[str, str],
+    lease_lock: Optional[threading.Lock] = None,
 ) -> Dict[str, int]:
     """Snapshot, update, verify, and atomically commit MediaLibrary.sqlitedb with retry on concurrent edits."""
     live_db_remote = f"{itunes_dir}/MediaLibrary.sqlitedb"
@@ -1748,7 +1766,7 @@ def sync_database_with_runner(
     lock_owner_remote = f"{itunes_dir}/{LOCK_DIR_NAME}/owner"
 
     for attempt in range(1, MAX_DB_COMMIT_ATTEMPTS + 1):
-        if not refresh_remote_lock(runner, itunes_dir, run_token):
+        if not refresh_remote_lock(runner, itunes_dir, run_token, lease_lock):
             raise RuntimeError("lost library import lock before database snapshot")
         staged_remote = f"{itunes_dir}/MediaLibrary.sqlitedb.import.{run_token}.{attempt}"
         backup_tmp_remote = f"{backup_remote}.tmp.{run_token}.{attempt}"
@@ -1988,7 +2006,8 @@ def import_with_runner(
     run_token = uuid.uuid4().hex[:12]
 
     acquire_remote_lock(runner, itunes_dir, run_token)
-    heartbeat = _LockLeaseHeartbeat(runner, itunes_dir, run_token, lease_refresh_seconds)
+    lease_lock = threading.Lock()
+    heartbeat = _LockLeaseHeartbeat(runner, itunes_dir, run_token, lease_lock, lease_refresh_seconds)
     heartbeat.start()
     commit_state = {"state": "not_started"}
     uploaded_relpaths: List[str] = []
@@ -2078,7 +2097,7 @@ def import_with_runner(
         dt = max(0.01, time.time() - t0)
         print(f"Transferred {total_bytes / (1024 * 1024):.1f} MiB in {dt:.1f}s")
 
-        if not refresh_remote_lock(runner, itunes_dir, run_token):
+        if not refresh_remote_lock(runner, itunes_dir, run_token, lease_lock):
             raise RuntimeError("lost library import lock during audio transfer")
 
         if runner.mode == "su":
@@ -2107,7 +2126,7 @@ def import_with_runner(
                 )
 
         return sync_database_with_runner(
-            runner, itunes_dir, tracks, playlist_name, run_token, commit_state
+            runner, itunes_dir, tracks, playlist_name, run_token, commit_state, lease_lock
         )
     except Exception:
         if commit_state["state"] == "not_started":

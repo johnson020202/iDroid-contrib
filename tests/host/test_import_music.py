@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -384,7 +385,7 @@ class FakeAdbRunner:
                 f.write(f"cli:fake:1:{self.device_clock}:{tok}\n")
             return subprocess.CompletedProcess(script, 0, b"", b"")
 
-        # Lock lease refresh
+        # Lock lease refresh (honors exact temp filename + atomic rename so overlaps are tested!)
         if import_music.LOCK_DIR_NAME in script and "owner.tmp." in script:
             lock_dir = os.path.join(
                 self.home_dir,
@@ -393,14 +394,21 @@ class FakeAdbRunner:
             )
             owner_path = os.path.join(lock_dir, "owner")
             tok = script.split("case \"$cur\" in *:", 1)[1].split(")", 1)[0]
+            tmp_path = shlex.split(script.split("mv ", 1)[1])[0]
             if not os.path.isfile(owner_path):
                 return subprocess.CompletedProcess(script, 1, b"", b"missing")
             with open(owner_path, encoding="utf-8") as f:
                 cur = f.read().strip()
             if not cur.endswith(f":{tok}"):
                 return subprocess.CompletedProcess(script, 1, b"", b"not owner")
-            with open(owner_path, "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(f"cli:fake:1:{self.device_clock}:{tok}\n")
+            if getattr(self, "refresh_barrier", None) is not None:
+                self.refresh_barrier.wait(timeout=5.0)
+            try:
+                os.replace(tmp_path, owner_path)
+            except FileNotFoundError:
+                return subprocess.CompletedProcess(script, 1, b"", b"tmp vanished")
             self.lock_refresh_count += 1
             return subprocess.CompletedProcess(script, 0, b"", b"")
 
@@ -1214,7 +1222,27 @@ class ImportMusicTests(unittest.TestCase):
             # Importer 1 acquires lock at t0; simulate a 40-minute transfer with lease refreshes.
             import_music.acquire_remote_lock(runner, itunes_dir, "tok1")
             runner.device_clock += 1200  # +20 min
-            self.assertTrue(import_music.refresh_remote_lock(runner, itunes_dir, "tok1"))
+            # Deterministic concurrent overlap between two refreshes of the same lease (both succeed).
+            runner.refresh_barrier = threading.Barrier(2)
+            results = []
+            threads = [
+                threading.Thread(
+                    target=lambda: results.append(
+                        import_music.refresh_remote_lock(runner, itunes_dir, "tok1")
+                    )
+                )
+                for _ in range(2)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            runner.refresh_barrier = None
+            self.assertEqual(results, [True, True])
+
+            # Also verify serialized refresh with shared threading.Lock keeps ownership intact.
+            shared_lock = threading.Lock()
+            self.assertTrue(import_music.refresh_remote_lock(runner, itunes_dir, "tok1", shared_lock))
             runner.device_clock += 1200  # +40 min total (> 30 min TTL, but refreshed at +20 min!)
 
             # Importer 2 must NOT be able to reclaim the active refreshed lock!

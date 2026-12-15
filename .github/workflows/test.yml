@@ -112,6 +112,8 @@ jobs:
                 guest=true; host=true ;;
               tests/host/*Test.java)
                 android=true ;;
+              tests/host/test_import_music.py|scripts/import-music.py|tests/fixtures/music_import_cases.tsv)
+                android=true ;;
               tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*)
                 host=true ;;
               app/*|tests/android/*|scripts/check-translations.py)
@@ -161,11 +163,15 @@ jobs:
       - name: SurfaceFlinger timestamp tests
         if: needs.plan.outputs.gpu_perf == 'true'
         run: python3 -m unittest discover -s gpu/perf
+      - name: Music import tests
+        if: needs.plan.outputs.android == 'true'
+        run: python3 -m unittest discover -s tests/host -p 'test_import_music.py'
       - name: Java unit tests
         if: needs.plan.outputs.android == 'true'
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/MusicLibraryPlan.java tests/android/MusicLibraryPlanTest.java \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
@@ -182,9 +188,10 @@ jobs:
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
             app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java
-          for cls in PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
-                     ExternalTrackpadTest TorchLinkTest FirmwareChunkLogTest IpaSpaceTest IpaPayloadTest \
-                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest \
+          for cls in MusicLibraryPlanTest PhoneDisplayTest PosterCacheTest MacDesktopTest \
+                     ScrollPacingTest MacKeyMapTest ExternalTrackpadTest TorchLinkTest \
+                     FirmwareChunkLogTest IpaSpaceTest IpaPayloadTest InstallJobsTest \
+                     MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest \
                      OrientationLockSyncTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done

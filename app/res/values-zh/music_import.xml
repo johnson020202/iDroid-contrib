@@ -1,0 +1,18 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="music_import">导入音乐</string>
+    <string name="music_import_detail">将本地音频添加到 %1$s 的 Apple Music</string>
+    <string name="music_import_help">将所选的 ALAC、AAC（.m4a）、MP3、WAV、AIFF 或 FLAC 音频导入 Apple Music 本地资料库，无需 Mac 或 iCloud 资料库即可直接离线播放。首次导入前请先打开一次 Apple Music 以初始化资料库。</string>
+    <string name="music_no_ios">请先完成系统安装后再导入音乐。</string>
+    <string name="music_ios_only">仅 iPhone 和 iPad 支持导入音乐。</string>
+    <string name="music_android_unsupported">导入到 Apple Music 需要 Android 11 及以上版本（SQLite 3.24+）。</string>
+    <string name="music_open_app_first">请先打开一次 Apple Music 以创建媒体库，然后再试。</string>
+    <string name="music_no_picker">当前设备上没有可用的文件选择器。</string>
+    <string name="music_invalid_selection">无法读取所选音频文件。</string>
+    <string name="music_import_busy">已有音乐导入任务正在进行中。</string>
+    <string name="music_importing">正在向 Apple Music 导入 %1$d 首音频…</string>
+    <string name="music_import_done">已成功向 Apple Music 导入 %1$d 首曲目。</string>
+    <string name="music_import_done_skipped">已向 Apple Music 导入 %1$d 首曲目（跳过 %2$d 个不支持或无法读取的文件）。</string>
+    <string name="music_import_none_supported">所选文件中没有可导入的受支持音频格式。</string>
+    <string name="music_import_failed">音乐导入失败：%1$s</string>
+</resources>

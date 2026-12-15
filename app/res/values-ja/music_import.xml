@@ -1,0 +1,18 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="music_import">音楽をインポート</string>
+    <string name="music_import_detail">ローカル音声を %1$s の Apple Music に追加</string>
+    <string name="music_import_help">選択した ALAC・AAC（.m4a）・MP3・WAV・AIFF・FLAC ファイルを Apple Music のローカルライブラリに取り込み、Mac や iCloud ライブラリなしでオフライン再生できるようにします。初回インポート前に Apple Music を一度開いてライブラリを作成してください。</string>
+    <string name="music_no_ios">音楽をインポートする前にシステムのセットアップを完了してください。</string>
+    <string name="music_ios_only">音楽のインポートは iPhone と iPad でのみ利用できます。</string>
+    <string name="music_android_unsupported">Apple Music へのインポートには Android 11 以降（SQLite 3.24 以上）が必要です。</string>
+    <string name="music_open_app_first">先に Apple Music を一度開いてライブラリを作成してから、もう一度お試しください。</string>
+    <string name="music_no_picker">この端末には利用可能なファイル選択アプリがありません。</string>
+    <string name="music_invalid_selection">選択した音声ファイルを読み込めませんでした。</string>
+    <string name="music_import_busy">音楽のインポートがすでに進行中です。</string>
+    <string name="music_importing">%1$d 件の音声ファイルを Apple Music にインポート中…</string>
+    <string name="music_import_done">%1$d 曲を Apple Music にインポートしました。</string>
+    <string name="music_import_done_skipped">%1$d 曲を Apple Music にインポートしました（%2$d 件は非対応のためスキップ）。</string>
+    <string name="music_import_none_supported">選択したファイルに対応している音声形式がありませんでした。</string>
+    <string name="music_import_failed">音楽のインポートに失敗しました：%1$s</string>
+</resources>

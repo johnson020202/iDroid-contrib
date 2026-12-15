@@ -1,0 +1,18 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="music_import">Import music</string>
+    <string name="music_import_detail">Add local audio files to %1$s Apple Music</string>
+    <string name="music_import_help">Copies selected ALAC, AAC (.m4a), MP3, WAV, AIFF, or FLAC files into Apple Music\'s local library so they can be played offline without a Mac or iCloud Music Library. Open Apple Music once before your first import so it creates its library database.</string>
+    <string name="music_no_ios">Finish setting up the system before importing music.</string>
+    <string name="music_ios_only">Music import is only available for iPhone and iPad.</string>
+    <string name="music_android_unsupported">Importing into Apple Music requires Android 11 or later (SQLite 3.24+).</string>
+    <string name="music_open_app_first">Open Apple Music once first so it creates its media library, then try again.</string>
+    <string name="music_no_picker">No file picker app is available on this device.</string>
+    <string name="music_invalid_selection">Could not read the selected audio files.</string>
+    <string name="music_import_busy">A music import is already running.</string>
+    <string name="music_importing">Importing %1$d audio file(s) to Apple Music…</string>
+    <string name="music_import_done">Imported %1$d track(s) into Apple Music.</string>
+    <string name="music_import_done_skipped">Imported %1$d track(s) into Apple Music (%2$d unsupported or skipped).</string>
+    <string name="music_import_none_supported">No supported audio files were found in the selection.</string>
+    <string name="music_import_failed">Music import failed: %1$s</string>
+</resources>

@@ -142,6 +142,7 @@ public final class SettingsActivity extends Activity {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
+        MusicImporter.picked(this, request, result, data);
     }
 
     @Override
@@ -305,6 +306,8 @@ public final class SettingsActivity extends Activity {
         if (current.ios()) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                     v -> InstallActivity.pick(this));
+            ui.row(g, getString(R.string.music_import), getString(R.string.music_import_detail, current.system),
+                    R.string.music_import_help, v -> MusicImporter.pick(this));
             row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
                     v -> Installer.manageHelper(this, current));
             row(g, getString(R.string.folder_title), getString(R.string.folder_detail),

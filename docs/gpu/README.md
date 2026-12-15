@@ -18,6 +18,8 @@ drivers). For build instructions, architecture overview, and test commands, see
   Snapdragon 8 Gen 2 is below metal2vulkan's floor, how `gpu-host --driver` loads Turnip through
   libadrenotools, the optional calibrated timestamps, and the `TP_UBWC_FLAG_HINT` mismatch behind
   diamond-shaped black dots.
+- [Splitting a 64-bit integer on Adreno 840](adreno-integer-words.md) — how a Vulkan
+  bitcast loses half of each word in a buffer copy and how to check the generated code.
 - [Stretched Photos thumbnails on the Adreno 750](adreno-narrow-unsigned-to-float.md) — the
   Qualcomm compiler fold of `float(narrow load) >= c` behind the Photos grid's lost aspect fill
   (#915), its probe, and why metal2vulkan converts a narrow unsigned integer as signed.

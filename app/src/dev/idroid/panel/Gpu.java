@@ -150,7 +150,8 @@ final class Gpu {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
                     }
-                    if (a.probe == Probe.SERVICES) return serviceOptions(home, true, enableCamera);
+                    if (a.probe == Probe.SERVICES)
+                        return serviceOptions(home, true, device == Device.PHONE && enableCamera);
                     List<String> o = options(c, home, a.small, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
@@ -189,7 +190,7 @@ final class Gpu {
     /**
      * EXPERIMENTAL: works through an experimental driver (e.g. PanVK on Mali).
      * APPS: for the apps alone, the window server compositing on the CPU.
-     * SERVICES: GPU acceleration for wallpaper and camera services on small-floor phones, the rest drawn on the CPU.
+     * SERVICES: built-in wallpapers (and camera on iPhone) use the GPU, the rest draws on the CPU.
      */
     enum Probe {
         YES, EXPERIMENTAL, APPS, SERVICES, NO_HOST, REFUSED;
@@ -287,6 +288,10 @@ final class Gpu {
         }
         if (shim && device != Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, device == Device.MAC ? Probe.YES : Probe.APPS));
+        // Keep the iPad's app-capable attempts first. Without Metal the default
+        // Mercury wallpaper stays black even when the CPU draws the Home Screen.
+        if (device == Device.PAD)
+            order.add(new Attempt(Driver.SYSTEM, true, false, Probe.SERVICES));
         return order;
     }
 

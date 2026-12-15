@@ -17,6 +17,8 @@ void init();
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);
+// Uninitialized arena allocation for callers that immediately overwrite all `size` bytes.
+void* alloc_raw(size_t size);
 void free(void* p);
 // Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 void zero(void* p, size_t len);

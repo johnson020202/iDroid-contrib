@@ -146,8 +146,19 @@ final class InstallHistory {
         }
     }
 
+    // Keep the daemon receipt unchanged. Unknown diagnostics stay visible verbatim.
+    static int executableProblem(String s) {
+        if (s.startsWith("Its executable is missing") || s.equals("Its executable is cut short."))
+            return R.string.ipa_bad_executable;
+        if (s.equals("It has no 64-bit ARM code.")) return R.string.ipa_no_arm64;
+        if (s.equals("It is encrypted by the App Store. Only decrypted IPA files can be installed."))
+            return R.string.ipa_store_encrypted;
+        return 0;
+    }
+
     private String detail(String s) {
-        if (s.startsWith("Its executable is missing")) return activity.getString(R.string.ipa_bad_executable);
+        int problem = executableProblem(s);
+        if (problem != 0) return activity.getString(problem);
         if (s.startsWith("Its Info.plist")) return activity.getString(R.string.ipa_bad_info);
         if (s.startsWith("The IPA file does not have one app")) return activity.getString(R.string.ipa_bad_payload);
         if (s.startsWith("LaunchServices did not")) return device.words(activity.getString(R.string.ipa_register_reason)).toString();

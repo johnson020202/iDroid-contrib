@@ -10,6 +10,7 @@ shows on a failed probe.
 
 iDroid: #148
 Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 1 +
  1 file changed, 1 insertion(+)

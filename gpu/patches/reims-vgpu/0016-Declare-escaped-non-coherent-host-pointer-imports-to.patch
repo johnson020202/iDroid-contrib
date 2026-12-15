@@ -49,7 +49,7 @@ index 0bded5a6e9b5c05c88a9305b845dd87dbc1c0bca..0394414f54f695f0e1926de4887cebb6
  
  /// `MTLSamplerState` (with `MTLSamplerStateSPI`).
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 068b04e809d0dd75bbd8be26f8c3b99e1cee7b39..f3ff2a802a577c06d65f0603dc3fb37972c2c9da 100644
+index 444877c49ca9d19e9a9b56118bb38ec791b0be0b..1c72af411da9df826a504a885c46f30219267e42 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 @@ -511,6 +511,9 @@ pub struct RtBuffer {

@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "download.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -32,6 +33,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "threads.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -249,6 +251,12 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   } else if (S_ISREG(st.st_mode)) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
+    if (!depth && download::importing(g_exe_path, src)) {
+      if (int error = download::snapshot(in, st)) {
+        close(in);
+        return d::err(error);
+      }
+    }
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;
@@ -1006,12 +1014,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_rename: case B_renameat: case B_renameatx_np: {
       bool isat = n != B_rename;
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
-      if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
+      // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
+      // the first link in the middle of either path.
+      const bool no_links = (fl & 0x10) != 0;
+      if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
+          (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
-      if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
       return true;
     }
@@ -1095,10 +1107,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
-        int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
-        tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
-        tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
+        // Darwin struct timeval has 64-bit tv_sec and 32-bit tv_usec followed by 4 bytes of padding.
+        struct { int64_t sec; int32_t usec; int32_t pad; } dtv[2];
+        memcpy(dtv, gp<uint8_t>(a[1]), sizeof dtv);
+        tv[0] = {dtv[0].sec, dtv[0].usec};
+        tv[1] = {dtv[1].sec, dtv[1].usec};
         tp = tv;
       }
       if (n == B_futimes) {
@@ -1567,7 +1580,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority: *out = Sys::ok(); return true;
+    case B_setpriority:
+      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
+      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+      *out = Sys::ok();
+      return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));

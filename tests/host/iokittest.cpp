@@ -99,8 +99,14 @@ void changed(bool) {}
 }  // namespace hostlink
 
 namespace battery {
+bool g_enabled = false;
+int g_interest_calls = 0;
+bool enabled() { return g_enabled; }
 bool current(Report*, int64_t*) { return false; }
-uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) { return 0; }
+uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) {
+  ++g_interest_calls;
+  return 0xBEEF;
+}
 }  // namespace battery
 
 namespace wifi {
@@ -416,6 +422,13 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val powerSource = Val::dictOf({
+      {"name", Val("AppleSmartBattery")}, {"class", Val("AppleSmartBattery")}, {"id", Val(6)},
+      {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("AppleSmartBattery"), Val("IOPMPowerSource"), Val("IOService")})},
+      {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -423,7 +436,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, powerSource})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -496,6 +509,50 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+
+  // Battery interest registration must succeed when the battery link is enabled even
+  // before the first reading arrives (late host connection after wait_for_report timeout).
+  {
+    std::string interest;
+    const char kType[] = "IOGeneralInterest";
+    const uint32_t size = sizeof(kType);  // includes NUL
+    const uint32_t padded = (size + 3) & ~3u;
+    put32(interest, 0);
+    put32(interest, size);
+    interest.append(kType, size);
+    interest.append(padded - size, '\0');
+    put32(interest, 1);  // ref count
+    put32(interest, 0x12345678);
+    put32(interest, 0);
+
+    std::string matchBattery;
+    putCStr(matchBattery, "<dict><key>IOProviderClass</key><string>IOPMPowerSource</string></dict>");
+    const uint64_t biter = ask_port(2804, mig::Kobj::kIoObject, 0, matchBattery);
+    const uint64_t bnode = ask_port(2802, mig::Kobj::kIoIterator, biter);
+    expect("battery node found", bnode != ~0ull, 1);
+
+    mig::Request rq{};
+    rq.id = 2869;  // io_service_add_interest_notification_64
+    rq.kobj_data = bnode;
+    rq.nports = 1;
+    rq.ports[0] = 0x100;
+    rq.data = reinterpret_cast<const uint8_t*>(interest.data());
+    rq.data_size = static_cast<uint32_t>(interest.size());
+
+    battery::g_enabled = false;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outDisabled;
+    expect("battery interest disabled without report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outDisabled) && outDisabled.ret == 0 &&
+               outDisabled.reply_notifier == 0 && battery::g_interest_calls == 0, 1);
+
+    battery::g_enabled = true;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outEnabled;
+    expect("battery interest enabled before first report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outEnabled) && outEnabled.ret == 0 &&
+               outEnabled.reply_notifier == 0xBEEF && battery::g_interest_calls == 1, 1);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

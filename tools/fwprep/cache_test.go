@@ -572,6 +572,30 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	}
 }
 
+func TestChronoIconPatchesOnlyOnPhone(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	dir := t.TempDir()
+	for _, uuid := range []string{phoneCacheUUID, padCacheUUID} {
+		header := make([]byte, 0x68)
+		id, err := hex.DecodeString(uuid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(header[0x58:], id)
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), header, 0644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738} {
+			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
+			if found != (uuid == phoneCacheUUID) {
+				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
+			}
+		}
+	}
+}
+
 func TestCPUOverlay(t *testing.T) {
 	dir := t.TempDir()
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")

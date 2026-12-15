@@ -38,6 +38,7 @@
 #include "torch.h"
 #include "wifi.h"
 #include "darwin.h"
+#include "download.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -318,6 +319,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
+    if (int error = download::lock_writer(fd, host_path)) {
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
+  }
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
@@ -2126,6 +2133,54 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        if (call == 182) {
+          // Process responsibility query (libquarantine responsibility_get_*).
+          // macOS tccd calls this on every request to resolve the responsible audit token
+          // and executable path when building attribution chains (e.g. Dock's
+          // kTCCServiceScreenCapture check for minimized window thumbnails). Without it,
+          // ENOATTR fails every attribution lookup.
+          // Arg layout (10 x uint64_t):
+          //   [0] pid, [1] pidversion, [2] audit_token_t* (optional),
+          //   [3] size_t* path_len_inout (optional), [4] char* path_buf (optional),
+          //   [5] uint64_t* flags/id (optional),
+          //   [6..7] and [8..9] optional secondary (size_t* len, char* buf) outputs.
+          uint64_t args[10] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          int32_t pid = static_cast<int32_t>(args[0]);
+          proc::Cred cr{};
+          if (!proc::cred_of_pid(pid, &cr)) return Sys::fail(d::ESRCH_);
+          if (args[2]) {
+            int32_t asid = proc::asid_of_pid(pid);
+            int32_t tok[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid),
+                              static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
+                              static_cast<int32_t>(cr.rgid), pid, asid, 1};
+            if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
+          }
+          if (args[3] && args[4]) {
+            uint64_t cap = 0;
+            if (!copy_in(&cap, args[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+            char path[path::kMax] = {};
+            if (proc::path_of(pid, path, sizeof path)) {
+              size_t len = strlen(path) + 1;
+              if (cap < len) return Sys::fail(d::ERANGE_);
+              if (!copy_out(args[4], path, len)) return Sys::fail(d::EFAULT_);
+              uint64_t out_len = len;
+              if (!copy_out(args[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+            } else {
+              uint64_t zero = 0;
+              if (!copy_out(args[3], &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
+            }
+          }
+          // Secondary attribute buffers are not populated; report 0 length so callers do
+          // not interpret the input capacity as written bytes.
+          uint64_t zero = 0;
+          if (args[6] && args[7] && !copy_out(args[6], &zero, sizeof zero))
+            return Sys::fail(d::EFAULT_);
+          if (args[8] && args[9] && !copy_out(args[8], &zero, sizeof zero))
+            return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         // macOS xpcproxy sets up process responsibility here. Like call 87 this
         // is a setter, not a query for an existing quarantine attribute.
         if (call == 181) return Sys::ok();

@@ -12,6 +12,7 @@ Apple family).
 
 iDroid: c4c9bb0
 Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  guest/bundle/src/RgfxFeatureProfile.hpp | 46 +++++++++++++++++++++++--
  guest/bundle/src/RgfxMetalDevice.mm     |  9 ++++-
@@ -88,7 +89,7 @@ diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDev
 index 968d6e463b04669349f1774467dbc0ede0df1608..86104d708c32ff7cd4a8d49b9eeba8928e90df45 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2160,7 +2160,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2160,7 +2160,11 @@ - (BOOL)supportsPlacementSparse
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
  {
  	// By raw value: the blob lists every family of the host's SDK and -1009, the device-info
@@ -101,7 +102,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..86104d708c32ff7cd4a8d49b9eeba892
  	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
  }
  
-@@ -2175,6 +2179,9 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2175,6 +2179,9 @@ - (BOOL)rgfxAppleRules
  
  - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
  {

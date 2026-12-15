@@ -845,6 +845,11 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
   return kr;
 }
 
+// Reuse already faulted-in pages for repeated image copies. One buffer per process,
+// with independent mappings for larger or concurrent copies so no caller waits.
+alignas(kHostPage) uint8_t g_copy_stage[512 << 10];
+std::atomic_flag g_copy_busy = ATOMIC_FLAG_INIT;
+
 // Copies through a staging buffer: the whole source is read before any destination byte is
 // written, since it may overlap or alias the destination, or fault. A destination the caller
 // has not checked is checked here once the source is known to be good, unless it lies in one
@@ -853,8 +858,12 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
   // A small copy stages on the stack: a mapping made and unmade per call costs more than it.
   constexpr uint64_t kStackStage = 16 << 10;
   alignas(16) uint8_t on_stack[kStackStage];
-  uint8_t* bytes = on_stack;
-  if (size > kStackStage) {
+  uint8_t* bytes;
+  if (size <= kStackStage) {
+    bytes = on_stack;
+  } else if (size <= sizeof g_copy_stage && !g_copy_busy.test_and_set(std::memory_order_acquire)) {
+    bytes = g_copy_stage;
+  } else {
     void* m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return kKernResourceShortage;
     bytes = static_cast<uint8_t*>(m);
@@ -868,7 +877,8 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
     kr = classify_copy_target(dst, size, &target, &prot);
   }
   if (!kr) kr = write_guest_bytes(dst, bytes, size);
-  if (bytes != on_stack) munmap(bytes, size);
+  if (bytes == g_copy_stage) g_copy_busy.clear(std::memory_order_release);
+  else if (bytes != on_stack) munmap(bytes, size);
   return kr;
 }
 
@@ -1292,6 +1302,7 @@ void reset_local() {
   // another parent thread held them at the moment of fork(), matching vm::reset().
   isa_compat::forget_all();
   g_regions.reset(false);
+  g_copy_busy.clear(std::memory_order_relaxed);
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
@@ -1307,6 +1318,7 @@ void reset_local() {
 void reset_lock_after_fork() {
   isa_compat::reset_after_fork();
   g_regions.reset(true);
+  g_copy_busy.clear(std::memory_order_relaxed);
   g_local_lock.clear(std::memory_order_relaxed);
   g_completed_lock.clear(std::memory_order_relaxed);
   memset(g_completed, 0, sizeof g_completed);

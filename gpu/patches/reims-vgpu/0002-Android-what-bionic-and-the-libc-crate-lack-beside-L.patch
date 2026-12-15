@@ -13,6 +13,7 @@ still assume glibc:
 
 iDroid: c4c9bb0
 Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  .../src/core/testkit/death/sys/linux.rs       | 24 +++++++++++++++++--
  crates/reims-vgpu-vulkan/src/gpu/resource.rs  |  7 +++++-

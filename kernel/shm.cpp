@@ -27,6 +27,9 @@ namespace {
 // (large blocks are kept on their own free list by exact page count).
 constexpr uint64_t kArenaSize = 8ull << 30;  // virtual; pages are allocated on touch
 constexpr int kClasses = 16;                 // 32 << 0 .. 32 << 15 (1 MiB)
+// Low bit of Block::size on a queued large block marks that MADV_REMOVE already
+// punched its pages past the first 4 KiB header page back to zero holes.
+constexpr uint64_t kPunchedBit = 1;
 
 struct Block {  // header in front of every allocation
   uint64_t size;  // class size or page-run size
@@ -173,10 +176,14 @@ void init() {
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
 }
 
-void* alloc(size_t n) {
+namespace {
+
+void* alloc_impl(size_t n, bool zero_fill) {
+  if (n > SIZE_MAX - sizeof(Block) - 4096) fatal("shared arena allocation overflow");
   int c = class_of(n + sizeof(Block));
   Block* b = nullptr;
-  bool fresh = false;  // fresh arena memory is already zero (memfd pages)
+  bool fresh = false;    // fresh arena memory is already zero (memfd pages)
+  bool punched = false;  // MADV_REMOVE already cleared pages >= 4096 of a reused large block
   if (c >= 0) {
     uint64_t size = 32ull << c;
     {
@@ -225,8 +232,13 @@ void* alloc(size_t n) {
     Hold h(g_hdr->lock);
     uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
     Block** prev = &g_hdr->free_large;
-    for (b = g_hdr->free_large; b; prev = &b->next, b = b->next)
-      if (b->size == size) { *prev = b->next; break; }
+    for (b = g_hdr->free_large; b; prev = &b->next, b = b->next) {
+      if ((b->size & ~kPunchedBit) == size) {
+        *prev = b->next;
+        punched = (b->size & kPunchedBit) != 0;
+        break;
+      }
+    }
     if (!b) {
       fresh = true;
       g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
@@ -240,9 +252,21 @@ void* alloc(size_t n) {
   // message of every process takes.
   b->next = nullptr;
   void* r = b + 1;
-  if (!fresh) memset(r, 0, b->size - sizeof(Block));
+  if (zero_fill && !fresh && n > 0) {
+    if (punched) {
+      constexpr size_t kHeadZero = 4096 - sizeof(Block);
+      memset(r, 0, n < kHeadZero ? n : kHeadZero);
+    } else {
+      memset(r, 0, n);
+    }
+  }
   return r;
 }
+
+}  // namespace
+
+void* alloc(size_t n) { return alloc_impl(n, true); }
+void* alloc_raw(size_t n) { return alloc_impl(n, false); }
 
 void zero(void* p, size_t len) {
   uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + len;
@@ -260,14 +284,18 @@ void free(void* p) {
   int c = class_of(b->size);
   const bool small = c >= 0 && (32ull << c) == b->size;
   // Give a large block's pages back to the memfd (before the lock: it is still the
-  // caller's alone); the block stays reusable.
-  if (!small) madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size > 4096 ? b->size - 4096 : 0, MADV_REMOVE);
+  // caller's alone); the block stays reusable without re-faulting zeroed pages.
+  bool punched = false;
+  if (!small && b->size > 4096) {
+    punched = madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size - 4096, MADV_REMOVE) == 0;
+  }
   if (small) {
     Hold h(g_hdr->classes[c].lock);
     b->next = g_hdr->classes[c].head;
     g_hdr->classes[c].head = b;
   } else {
     Hold h(g_hdr->lock);
+    if (punched) b->size |= kPunchedBit;
     b->next = g_hdr->free_large;
     g_hdr->free_large = b;
   }

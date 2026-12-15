@@ -20,11 +20,12 @@ import java.util.UUID;
 final class InstallJobs {
     private static final String STAMP = "[0-9]{8}-[0-9]{6}-[0-9]{3}";
     private static final String ID = STAMP + "-[0-9a-f-]{36}";
-    final File inbox;
+    final File home, inbox;
     final File shares, pendingShares;
     private final File jobs, results, transactions;
 
     InstallJobs(File home) {
+        this.home = home;
         inbox = new File(home, "root/private/var/mobile/Media/iDroidInbox");
         shares = new File(inbox.getParentFile(), "iDroidShare");
         pendingShares = new File(home, "pending-shares");

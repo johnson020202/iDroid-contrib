@@ -11,6 +11,7 @@ commitAndWaitUntilSubmitted returned only at its scheduling.
 
 iDroid: c4c9bb0
 Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 26 ++++++++++++++++---
  1 file changed, 23 insertions(+), 3 deletions(-)

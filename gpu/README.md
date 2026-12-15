@@ -333,17 +333,25 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## In-place attachment reads (`gpu/patches/metal2vulkan`)
 
-On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840 and
-Mali-G715), `metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's
-own-inputs `VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core
-Animation's compositor (0 differing pixels on App Library against the copy-form reference,
-down from ~73,662) relies on four fixes in `gpu/patches/metal2vulkan`: clearing
-`DontCare` colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`
-(and skipping per-draw in-pass barriers beyond the load-to-first-read barrier when it is
-active), emitting an explicit load-to-first-read `BY_REGION` barrier, and using a
-two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single-sample
-passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs. GMEM
-split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
+The attachment feedback loop requires both `VK_EXT_attachment_feedback_loop_layout` and
+`VK_EXT_attachment_feedback_loop_dynamic_state` with their respective features. Each draw
+enables the loop for colour only when it reads through it. Tile-image reads additionally
+require `VK_EXT_shader_tile_image` with colour reads and accelerated coherent access.
+
+Without the loop (as on the Adreno 840 and Mali-G715), `metal2vulkan` uses a Vulkan
+render pass object. When the colour attachments support input usage, Metal's framebuffer
+fetch (`[[color(n)]]`) reads the current pixel with `subpassLoad` in `GENERAL` layout.
+
+Four changes in `gpu/patches/metal2vulkan` brought the App Library comparison against
+the copy-form reference from about 73,662 differing pixels to zero.
+
+- Clear `DontCare` colour loads to zero.
+- Enable `VK_EXT_rasterization_order_attachment_access` where available. With this feature,
+  skip per-draw in-pass barriers after the first load-to-read barrier.
+- Always order the load before the first in-place read with a `BY_REGION` barrier.
+- On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
+  one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
+  that also affects `VK_KHR_dynamic_rendering_local_read`.
 
 An uninterrupted colour pass with a stored output can omit the final write-back of
 cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
@@ -369,7 +377,7 @@ direct non-coherent imports so escaped GPU-address-only accesses receive submiss
 and completion invalidate without CPU copy-in. All other platforms and drivers keep the
 `HOST_COHERENT`-only requirement and copy fallback.
 
-`logicOp` and `dualSrcBlend` are optional too (`gpu/patches/metal2vulkan/0034`). A driver
+`logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
 the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and
 refuses only a pipeline that asks for another logic operation, or whose fragment function
@@ -386,6 +394,35 @@ triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
 The workaround skips draws with visibility results and
 non-indexed draws whose vertex shader reads draw bases.
 
+## Two-plane textures and buffer copies
+
+The runtime renders into `RGB8_444_2P` and `RGB8_420_2P` through an `RGBA16Float`
+image allocated on first use. For [4:2:0](https://github.com/steelbrain/metal2vulkan/pull/57),
+the store writes the green plane at full size and averages blue and red over each
+2 × 2 group for the other plane. The converted `YCBCR8_420_2P` and `YCBCR8_444_2P`
+formats support reading and sampling. On Adreno 840 the [integer conversion
+fix](https://github.com/steelbrain/metal2vulkan/pull/55) covers reads, nearest samples
+and gathers. Linear filtering uses the device's plane samples.
+
+Photos requests `ShaderRead | ShaderWrite | RenderTarget` on a two-plane photo.
+Camera requests `ShaderWrite | RenderTarget | PixelFormatView` on an `RGB8_420_2P`
+target. The [texture keeps the declared usage](https://github.com/steelbrain/metal2vulkan/pull/60).
+Its planes support reads, and the two RGB formats support rendering. A shader
+write through a slot still lacks a storage element. A converted format can be read
+with render usage declared, but a pass into it fails.
+
+For a WebKit mask that multiplies an `RGB10A8_2P_XR10` destination, the
+[fixed-function blend](https://github.com/steelbrain/metal2vulkan/pull/58)
+clips the mask to `[0, 1]`. Where the device orders colour attachment reads,
+iDroid multiplies in the fragment shader to preserve the wider range.
+With destination codes `(512, 256, 984, 191)` and a mask of
+`(1.25, 0.25, -0.25, 0.5)`, that path on Adreno 840 and native Metal on M4 Pro
+both produced `(544, 352, 234, 96)`. The alpha plane blends separately.
+
+A `set_bytes` copy read as a 64-bit integer exposed a separate compiler issue on
+Adreno 840. See [splitting a 64-bit integer on Adreno 840](../docs/gpu/adreno-integer-words.md)
+for the two Vulkan operations that separate the words without losing bits.
+
 ## What does not work yet
 
 - In the app: tried on one phone, with a Data volume that had booted before. The first
@@ -399,8 +436,14 @@ non-indexed draws whose vertex shader reads draw bases.
   threadgroup memory and barriers). Its blurs are switched to render passes for that; the
   backdrop's capture and the variable blur still run as kernels.
   `tests/guest/metalblur.m` times one of the kernels by itself.
-- Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
-  of the `RGB84442P` plane format are refused.
+- On Adreno 840, linear sampling of `YCBCR8_444_2P` at 3840 × 2160 can exceed the
+  runtime test's tolerance of 1.5/2048 at a texel centre. At (31, 0), a standalone Vulkan
+  sample of the luma plane gives code 135.375 where a direct read gives 135. This also
+  reproduces the red-channel difference after conversion (0.15916002 versus 0.15722656).
+- On the same Adreno 840 (driver `0x8034a003`), the runtime test placing an
+  `RGBA8Unorm` render target in a Shared heap fails with `Gap::HeapTexture`.
+  The image accepts memory type mask `0x1`. The heap uses a type with mask
+  `0x40`. The device also reports this mismatch on unpatched metal2vulkan.
 - In `gpu-host`: surface seeds and refills, dormant blocks and the copying form of the
   surface block call are not offered.
 - The library's own tests on the Adreno 840: 2850 of 2871 passed when the port was made
@@ -455,6 +498,12 @@ where its commit does.
 compiles by itself (`cargo check` of metal2vulkan's translator and runtime and of reims-vgpu's
 Vulkan and graphics crates, on a Linux host). The `GPU patches` workflow runs it where the
 patches, the pins or these scripts change.
+
+The runtime's `one_path` source check also runs under `cargo test`. In this series
+it reports the existing Qualcomm and ARM driver checks and the `M2V_DUMP_SPIRV`
+diagnostic in pipeline creation. Upstream requires a single path selected by
+Vulkan capabilities. Keep the driver workarounds separate from changes submitted
+upstream. The device-specific reasons are recorded in [GPU notes](../docs/gpu/README.md).
 
 ## Licenses
 

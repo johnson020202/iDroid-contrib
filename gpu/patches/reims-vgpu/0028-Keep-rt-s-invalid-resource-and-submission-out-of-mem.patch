@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Mon, 14 Dec 2026 17:43:08 +0800
+Subject: [PATCH] Keep rt's invalid-resource and submission out-of-memory error
+ codes
+
+metal2vulkan now reports an invalid resource and a queue submission
+out of memory separately. Give each its Metal error code. Neither
+consumes the device's first timeout. Checked both codes and the next
+in-flight loss in rt_s_errors_and_statuses_are_metal_s.
+
+Upstream-Status: Inappropriate [compatibility with iDroid's newer metal2vulkan pin]
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../reims-vgpu-vulkan/src/rt_platform/command.rs  | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 537d32449964302a655e7cc460ffdada07ba80ce..7f20f5b1729171681aec48c272787bdd0104fbcf 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -24,7 +24,9 @@
+ //!   for the device ([`RtDevice::loss`]); every other command buffer rt ends at the loss or after
+ //!   (in flight after it, held, not yet submitted or committed later) is a victim, so where none
+ //!   was in flight every one is. A command buffer rt ended without running (its device quiesced,
+-//!   its queue abandoned) is `Internal` (1) too. Each command buffer's answer is made as it
++//!   its queue abandoned) is `Internal` (1) too. An invalid resource and a submission out of
++//!   memory keep their Metal codes, `InvalidResource` (9) and `OutOfMemory` (8), without taking
++//!   the first hang's place. Each command buffer's answer is made as it
+ //!   completes, by a completed handler its commit adds ahead of core's ([`Failure`]), and kept:
+ //!   its handlers and `error` read the same one.
+ //! - **A lost device's line.** rt writes nothing at a loss, and nothing makes the device again:
+@@ -194,6 +196,9 @@ const IN_FLIGHT_NAMED: usize = 8;
+ /// `MTLCommandBufferErrorOutOfMemory`.
+ const ERROR_OUT_OF_MEMORY: i64 = 8;
+ 
++/// `MTLCommandBufferErrorInvalidResource`.
++const ERROR_INVALID_RESOURCE: i64 = 9;
++
+ /// A handler as rt runs it.
+ type Handler = Box<dyn FnOnce(&rt::CommandBuffer) + Send>;
+ 
+@@ -1185,7 +1190,8 @@ fn status(status: rt::CommandBufferStatus) -> CommandBufferStatus {
+ }
+ 
+ /// rt's error as Metal's `NSError` (the module's docs): `Timeout` for the first command buffer
+-/// lost in flight on the device whose loss is `loss`, `Internal` for any other; a command buffer
++/// lost in flight on the device whose loss is `loss`, `Internal` for its other victims or work
++/// never run. `InvalidResource` and `OutOfMemory` carry their own codes. A command buffer
+ /// that fails with its device lost tells `loss`, with rt's cause, which `cause` reads
+ /// ([`DeviceLoss::lost`]), and one lost in flight the guest's names for its work, `work`, where
+ /// its caller named them, or its number on the device's list of command buffers in flight,
+@@ -1209,6 +1215,8 @@ fn ns_error(
+         {
+             ERROR_TIMEOUT
+         }
++        rt::CommandBufferError::InvalidResource => ERROR_INVALID_RESOURCE,
++        rt::CommandBufferError::OutOfMemory => ERROR_OUT_OF_MEMORY,
+         _ => ERROR_INTERNAL,
+     };
+     NsErrorText {
+@@ -1843,7 +1851,7 @@ mod tests {
+     /// statuses are Metal's values.
+     #[test]
+     fn rt_s_errors_and_statuses_are_metal_s() {
+-        use rt::CommandBufferError::{DeviceLost, NotRun};
++        use rt::CommandBufferError::{DeviceLost, InvalidResource, NotRun, OutOfMemory};
+         let codes = |errors: &[rt::CommandBufferError]| {
+             let loss = DeviceLoss::new("a GPU".to_owned());
+             (errors.iter())
+@@ -1857,6 +1865,7 @@ mod tests {
+         assert_eq!(codes(&[in_flight, in_flight, held]), [2, 1, 1]);
+         assert_eq!(codes(&[held, NotRun, in_flight, in_flight]), [1, 1, 2, 1]);
+         assert_eq!(codes(&[NotRun, held]), [1, 1]);
++        assert_eq!(codes(&[InvalidResource, OutOfMemory, in_flight]), [9, 8, 2]);
+         // A command buffer keeps its answer; the device's next one lost in flight is a victim.
+         let loss = Arc::new(DeviceLoss::new("a GPU".to_owned()));
+         let failure = |loss: &Arc<DeviceLoss>| Failure {

@@ -178,8 +178,12 @@ struct Task {
   bool ever_used;               // slot has been allocated at least once
 };
 
-// Registry entries that have one port each (an iPhone's registry has a few thousand).
-constexpr uint32_t kMaxIoObjects = 8192;
+// Registry entries that have one port each. A node id is an index into the registry, and
+// the table is the port table's size: a registry with more entries than the port space
+// could ever give ports is not one this kernel can serve anyway. Every entry must be
+// here, not just the first few thousand: an entry past the table gets a new port at
+// every lookup, which is the leak of #1524 over again.
+constexpr uint32_t kMaxIoObjects = kMaxPorts;
 
 struct Ipc {
   shm::Lock lock;
@@ -1106,7 +1110,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.copy = p[9];
         d.size = sz;
         if (sz) {
-          d.data = static_cast<uint8_t*>(shm::alloc(sz));
+          d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
           memcpy(d.data, reinterpret_cast<void*>(addr), sz);
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
@@ -1147,7 +1151,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   }
   m->body_len = static_cast<uint32_t>(end - p);
   if (m->body_len) {
-    m->body = static_cast<uint8_t*>(shm::alloc(m->body_len));
+    m->body = static_cast<uint8_t*>(shm::alloc_raw(m->body_len));
     memcpy(m->body, p, m->body_len);
   }
   *out = m;
@@ -1939,14 +1943,17 @@ uint32_t io_object_port(uint32_t node) {
   return insert(io_object_id(node), R_SEND);
 }
 
-// The kernel object `name` stands for is gone (a thread ended, a semaphore was destroyed):
-// its port dies, and the names tasks have for it become dead names.
+// The thread `name` stands for ended: its port dies, and the names tasks have for it become
+// dead names. Only a thread's port: bsdthread_terminate passes the name the guest gives it,
+// and once a thread's name has been let go of it can come to name something else, such as a
+// semaphore. XNU only drops a reference on it there; killing a semaphore ends its waiters
+// with KERN_TERMINATED, which libdispatch aborts on.
 void kobject_destroy(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
   if (!e || e->dead_urefs || e->port == kDead) return;
   Port& p = g->ports[e->port];
-  if (p.kind != Kind::kKobj || p.owner_task != g_task) return;
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kThread || p.owner_task != g_task) return;
   kill_port(e->port);
 }
 
@@ -2695,7 +2702,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->descs[0].port = service;
   m->descs[0].right = R_SEND;
   m->body_len = size;
-  m->body = static_cast<uint8_t*>(shm::alloc(size));
+  m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
   memcpy(m->body, body, size);
   if (notifier.interest_active) {
     notifier.interest_queued = true;
@@ -2843,10 +2850,13 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   if (ready) hook(cookie);
 }
 
-void clear_ready_hook(uint32_t name) {
+void clear_ready_hook(uint32_t name, uint64_t cookie) {
   IpcHold h;
   Entry* e = entry(name);
-  if (e && e->port != kDead) g->ports[e->port].hook_task = -1;
+  if (e && e->port != kDead) {
+    Port& p = g->ports[e->port];
+    if (p.hook_task == g_task && p.hook_cookie == cookie) p.hook_task = -1;
+  }
 }
 
 uint32_t mk_timer_create() {

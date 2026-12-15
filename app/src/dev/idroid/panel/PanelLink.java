@@ -90,6 +90,12 @@ final class PanelLink {
         writer.start();
     }
 
+    void refreshDisplayRotation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.refreshDisplayRotation();
+    }
+
     void stop() {
         Socket s;
         Thread r, w;
@@ -191,6 +197,14 @@ final class PanelLink {
     /** Sends a HID key press/release on any usage page (0x07 keyboard, 0x0C consumer). */
     void hidKey(int page, int usage, boolean down) {
         send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+    }
+
+    // One outbox entry: a reconnect or batch boundary must not split the two key records.
+    void tapReturn() {
+        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        send(pair);
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */

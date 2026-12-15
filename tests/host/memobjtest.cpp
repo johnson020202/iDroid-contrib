@@ -1083,6 +1083,41 @@ int main() {
     vm::release(rsrc, vm::kPage);
   }
 
+  // Unaligned copies stage the bytes even when the range is large enough for a snapshot.
+  {
+    constexpr uint64_t base = 0x401000000ull;
+    constexpr size_t span = 1 << 20;
+    if (mmap(reinterpret_cast<void*>(base), 4 * span, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap copy buffers failed");
+    pthread_barrier_t start;
+    pthread_barrier_init(&start, nullptr, 2);
+    struct Copy {
+      uint64_t src;
+      pthread_barrier_t* start;
+      bool ok = true;
+    } copies[] = {{base + 1, &start}, {base + 2 * span + 1, &start}};
+    auto run = +[](void* arg) -> void* {
+      auto& c = *static_cast<Copy*>(arg);
+      const uint64_t dst = c.src + span;
+      for (int i = 0; i < 32; ++i) {
+        size_t len = (i % 4 == 3 ? 640 : 288) << 10;
+        memset(reinterpret_cast<void*>(c.src), (c.src - base) / span + 4 * i, len);
+        pthread_barrier_wait(c.start);
+        if (memobj::vm_copy(c.src, len, dst) ||
+            memcmp(reinterpret_cast<void*>(c.src), reinterpret_cast<void*>(dst), len)) c.ok = false;
+      }
+      return nullptr;
+    };
+    pthread_t peer;
+    if (pthread_create(&peer, nullptr, run, &copies[1])) fatal("copy thread failed");
+    run(&copies[0]);
+    pthread_join(peer, nullptr);
+    pthread_barrier_destroy(&start);
+    check(copies[0].ok && copies[1].ok, "concurrent vm_copy calls keep staged bytes independent");
+    vm::release(base, 4 * span);
+  }
+
   cleanup_dir(path::g_shm_dir);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

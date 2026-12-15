@@ -314,7 +314,8 @@ final class Kernel {
      * it, and what is left of a download or an install, so that the device has no firmware
      * again. The device's settings and logs stay. A system that runs is powered off first.
      * All of it is moved aside under boot's lock, so a boot asked for meanwhile finds no
-     * firmware; finishDeleting then frees the storage. Returns whether all of it moved.
+     * firmware; finishDeleting then frees the storage. Returns whether all of it moved. Run
+     * between the IPA worker's tasks (Installer.between), which leave a deleted system alone.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
         if (d == Device.current(c)) switchTo(c, d);

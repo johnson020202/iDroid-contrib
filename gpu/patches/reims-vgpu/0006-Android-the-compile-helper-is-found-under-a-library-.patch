@@ -9,6 +9,7 @@ helper lies beside the process's executable as libreims_vgpu_compile.so there.
 
 iDroid: 2ba9d46
 Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/reims-vgpu-vulkan/src/rt_platform/stage.rs | 5 +++++
  1 file changed, 5 insertions(+)

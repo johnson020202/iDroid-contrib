@@ -17,6 +17,7 @@ GPU's own texture layout, and the bundle had neither half:
 
 iDroid: c4c9bb0 6d31b8a
 Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  guest/bundle/src/RgfxMetalDevice+Resources.mm |  88 ++++++++
  guest/bundle/src/RgfxMetalDevice.mm           |   7 +-
@@ -37,7 +38,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8f8b89f5f38a5646f1224657f7e18780
  
  #include <cstdio>
  #include <mutex>
-@@ -120,6 +121,38 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -120,6 +121,38 @@ void noteNil(const char *creator, const char *cause, const std::string &asked)
  
  } // namespace
  
@@ -76,7 +77,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8f8b89f5f38a5646f1224657f7e18780
  @implementation RgfxMetalDevice (Resources)
  
  // --- buffers -----------------------------------------------------------------
-@@ -394,6 +427,61 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -394,6 +427,61 @@ @implementation RgfxMetalDevice (Resources)
  	                                bytesPerRow:bytesPerRow];
  }
  
@@ -142,7 +143,7 @@ diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDev
 index 86104d708c32ff7cd4a8d49b9eeba8928e90df45..fa4b61b0c7ebebfb74d5d92cbc58808da060e23e 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2743,13 +2743,14 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2743,13 +2743,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
  	return nil;
  }
  

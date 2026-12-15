@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
@@ -179,6 +180,7 @@ int main(int argc, char** argv) {
     logf("ikernel: open files per process: %llu, was %llu%s",
          static_cast<unsigned long long>(files.rlim_cur), static_cast<unsigned long long>(was.rlim_cur),
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
+  threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   if (display) {
@@ -200,6 +202,39 @@ int main(int argc, char** argv) {
     if (slash != std::string::npos) d.resize(slash);
     hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
   }
+  if (identity::phone() && !scratch) {
+    // MobileGestalt caches its answers, main-screen-width, -height and -scale among them, and
+    // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
+    // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
+    // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
+    // dropped when the display differs from the last boot's, recorded beside the root.
+    const auto& phone = identity::get();
+    char mode[48];
+    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
+             identity::display_scale());
+    std::string d(root);
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    size_t slash = d.find_last_of('/');
+    if (slash != std::string::npos) d.resize(slash ? slash : 1);
+    else d = ".";
+    const std::string marker = (d == "/" ? "" : d) + "/display-mode";
+    char last[48] = {};
+    if (FILE* f = fopen(marker.c_str(), "r")) {
+      if (!fgets(last, sizeof last, f)) last[0] = 0;
+      fclose(f);
+    }
+    if (strcmp(last, mode) != 0) {
+      const std::string cache = std::string(root) +
+          "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
+          "/Library/Caches/com.apple.MobileGestalt.plist";
+      if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
+        if (FILE* f = fopen(marker.c_str(), "w")) {
+          fputs(mode, f);
+          fclose(f);
+        }
+      }
+    }
+  }
   {
     // A boot starts with no POSIX shared memory objects.
     const char* cmd = path::shm_dir();
@@ -220,8 +255,10 @@ int main(int argc, char** argv) {
   wifi::init();
   if (wifi_socket) wifi::enable();
   iokit::init();
-  if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
-    logf("ikernel: battery link: no initial reading");
+  if (battery_socket && hostlink::serve_battery(battery_socket)) {
+    battery::enable();
+    if (!battery::wait_for_report()) logf("ikernel: battery link: no initial reading");
+  }
   if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
     logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests

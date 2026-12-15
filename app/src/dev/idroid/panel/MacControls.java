@@ -25,9 +25,8 @@ import java.util.function.Supplier;
 
 /**
  * Minimal desktop input overlay for macOS (Device.MAC): a floating keyboard toggle that opens
- * Android's soft keyboard (IME) and a compact Mac modifier bar (Esc, Tab, Ctrl, Opt, Cmd,
- * arrows, Spotlight), translating IME text and physical USB/Bluetooth KeyEvents into USB HID
- * keyboard usage page (0x07) packets over PanelLink.
+ * Android's soft keyboard (IME) and a compact Mac key bar, translating IME text and physical
+ * USB/Bluetooth KeyEvents into USB HID keyboard usage page (0x07) packets over PanelLink.
  */
 final class MacControls extends FrameLayout {
     // USB HID Keyboard/Keypad usage codes (page 0x07).
@@ -75,7 +74,7 @@ final class MacControls extends FrameLayout {
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
 
-        // Compact Mac modifier strip shown at top-center only while soft keyboard is open.
+        // The Mac key bar is visible at the top while the soft keyboard is open.
         HorizontalScrollView barScroll = new HorizontalScrollView(context);
         barScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout bar = new LinearLayout(context);
@@ -86,6 +85,7 @@ final class MacControls extends FrameLayout {
 
         bar.addView(keyChip("Esc", v -> tapHid(HID_ESCAPE, false)));
         bar.addView(keyChip("Tab", v -> tapHid(HID_TAB, false)));
+        bar.addView(keyChip("Caps Lock", v -> tapHid(MacKeyMap.HID_CAPS_LOCK, false)));
         ctrlBtn = keyChip("⌃", v -> toggleModifier(HID_LCTRL));
         altBtn = keyChip("⌥", v -> toggleModifier(HID_LALT));
         cmdBtn = keyChip("⌘", v -> toggleModifier(HID_LGUI));

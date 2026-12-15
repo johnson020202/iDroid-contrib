@@ -16,6 +16,7 @@ What the swapchain takes of Android's surfaces:
 
 iDroid: c4c9bb0
 Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/reims-vgpu-c/include/reims_vgpu.h      |  32 ++
  crates/reims-vgpu-c/src/window.rs             |  52 +++

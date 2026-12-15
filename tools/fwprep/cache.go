@@ -610,6 +610,15 @@ var macCodePatches = []codePatch{
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
+	phoneCacheUUID: append(codePatches,
+		// ChronoServices IconStore: HEVC encoding fails with -12782, leaving
+		// chronod with empty temporary files to discard on every boot. Take
+		// the PNG case for both the cache URL and the ImageIO destination.
+		codePatch{addr: 0x18BFF7CAC, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
+			words: []uint32{branch(0x18BFF7CAC, 0x18BFF7D00)}},
+		codePatch{addr: 0x18C07A738, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
+			words: []uint32{branch(0x18C07A738, 0x18C07A774)}},
+	),
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
 }
@@ -1122,7 +1131,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-2\n" // 1: display gamut; 2: display query retry budget (also iPad)
+	phoneCachePatchVersion = "phone-3\n" // 3: ChronoServices PNG icons
 )
 
 func refreshCachePatches(root string) error {

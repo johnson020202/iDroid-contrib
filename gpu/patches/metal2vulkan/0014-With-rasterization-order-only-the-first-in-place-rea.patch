@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin DONADIEU <martindonadieu@gmail.com>
+Date: Fri, 11 Dec 2026 02:08:38 +0000
+Subject: [PATCH] With rasterization order, only the first in-place read pays a
+ barrier
+
+Where VK_EXT_rasterization_order_attachment_access is active the subpass's flag orders a later
+draw's reads after earlier draws' writes, so the per-draw barrier is recorded for the load to
+the rendering instance's first read alone (in_place_first_pending, set at each begin and at an
+interrupt's restart).
+
+iDroid: 905be2f (#163)
+Upstream-Status: Pending
+Signed-off-by: Martin Donadieu <martindonadieu@gmail.com>
+Signed-off-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Co-authored-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/render_encoder.rs                     | 46 ++++++++++++-------
+ 1 file changed, 30 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 83715839e78813ee7e79602d4641cbd90869ebc9..90fede83898407498ce062946ee058d28b09df70 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1051,6 +1051,10 @@ pub struct RenderCommandEncoder {
+     /// (a memory barrier after them, or a colour read): the next draw that reads in place records
+     /// that barrier first ([`Metrics::in_pass_barriers`](crate::Metrics::in_pass_barriers)).
+     in_place_owed: bool,
++    /// True until the first in-place attachment read of the current rendering instance (reset on
++    /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
++    /// after an ordinary draw or mid-pass restart.
++    in_place_first_pending: bool,
+     /// The pass's set 3, the input attachments, written at its first draw that reads in place.
+     inputs: Option<vk::DescriptorSet>,
+     /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
+@@ -1162,6 +1166,7 @@ impl CommandBuffer {
+                     shadow_slots: Vec::new(),
+                     in_place: InPlace::default(),
+                     in_place_owed: false,
++                    in_place_first_pending: true,
+                     inputs: None,
+                     inputs_bound: false,
+                     facts: Facts::default(),
+@@ -3064,14 +3069,23 @@ impl RenderCommandEncoder {
+     /// before a later draw's input reads of the same pixel by it. Counted in
+     /// [`Metrics::attachment_in_place_reads`](crate::Metrics::attachment_in_place_reads).
+     fn in_place_ordered(&mut self) {
+-        self.rendering();
+         let core = &*self.core;
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         // The rendering's first draw that reads in place pays it too: Vulkan orders the
+         // attachment's load before the draw's input attachment read, and the barrier makes that
+-        // order explicit on tiled GPUs whose drivers need it.
+-        if self.in_place_owed || !self.drew {
++        // order explicit on tiled GPUs whose drivers need it. Where
++        // `VK_EXT_rasterization_order_attachment_access` is active (`core.raster_order`), the
++        // subpass flag already orders later draws' colour-attachment reads after earlier draws'
++        // writes in rasterization order without a per-draw subpass barrier, while
++        // `in_place_first_pending` still guarantees one load-to-first-read barrier in each
++        // rendering instance (even after ordinary draws or an `interrupt()` restart).
++        let needs_barrier = if core.raster_order {
++            self.in_place_first_pending
++        } else {
++            self.in_place_owed || self.in_place_first_pending
++        };
++        if needs_barrier {
+             let barrier = [vk::MemoryBarrier2::default()
+                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                 .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+@@ -3086,8 +3100,9 @@ impl RenderCommandEncoder {
+             unsafe { core.device.cmd_pipeline_barrier2(self.command, &dependency) };
+             building.count(Metric::OtherBarriers);
+             building.count(Metric::InPassBarriers);
+-            self.in_place_owed = false;
+         }
++        self.in_place_owed = false;
++        self.in_place_first_pending = false;
+         building.count(Metric::AttachmentInPlaceReads);
+     }
+ 
+@@ -4505,12 +4520,19 @@ impl RenderCommandEncoder {
+                 self.overs_after(commands);
+             }
+         }
++        // The first input-attachment barrier belongs to the subpass, after the load.
++        self.rendering();
++        if self.in_place.reads() {
++            if self.core.tile_image_color_read {
++                // A coherent tile-image read is already ordered after earlier colour writes.
++                self.building().count(Metric::AttachmentInPlaceReads);
++            } else {
++                self.in_place_ordered();
++            }
++        }
+         if inputs {
+             self.inputs_written()?;
+         }
+-        // The rendering begins at the encoder's first draw, after what that draw records outside
+-        // it first.
+-        self.rendering();
+         // The draw writes the pass's attachments, where it rasterizes: an execution's commands
+         // may each set a pipeline of their own.
+         if !discards || commands {
+@@ -5570,15 +5592,6 @@ impl RenderCommandEncoder {
+                         .expect("an encoder holds its command buffer's recording until it ends")
+                         .count(Metric::AttachmentLoopReads);
+                 }
+-                if self.in_place.reads() {
+-                    if self.core.tile_image_color_read {
+-                        // A tile-image read is coherent: in rasterization order after the colour
+-                        // writes of every earlier fragment, so no barrier goes before it.
+-                        self.building().count(Metric::AttachmentInPlaceReads);
+-                    } else {
+-                        self.in_place_ordered();
+-                    }
+-                }
+             }
+             None => self.clear_attachment_reads(),
+         }
+@@ -5961,6 +5974,7 @@ impl RenderCommandEncoder {
+         // barriers of its own.
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
++        self.in_place_first_pending = true;
+         recorded
+     }
+ 

@@ -48,6 +48,7 @@
     <string name="gpu_checking">GPU を確認中…</string>
     <string name="gpu_ok">GPU で iOS を描画できます。</string>
     <string name="gpu_experimental">実験的な GPU サポート（PanVK）：GPU で iOS を描画できます。</string>
+    <string name="gpu_pad_services">iPadOS は CPU で描画します。内蔵壁紙には GPU を使用できます。</string>
     <string name="gpu_services">iOS は CPU で描画します。内蔵壁紙に加え、カメラコンポーネントがインストールされている場合はカメラのプレビューにも GPU を使用できます。</string>
     <string name="diag_service_gpu">CPU（一部の機能は GPU）</string>
     <string name="gpu_apps">文字盤とアプリは GPU で描画でき、画面合成はプロセッサで行います。</string>
@@ -207,6 +208,7 @@
     <string name="settings_delete_system_delete">削除</string>
     <string name="settings_delete_system_done">システムを削除しました（%1$s を解放）</string>
     <string name="settings_delete_system_failed">システムを完全には削除できませんでした。</string>
+    <string name="settings_delete_system_installing">アプリをインストール中です。完了してからもう一度お試しください。</string>
     <string name="settings_mac_touch">macOS のタッチ入力</string>
     <string name="settings_mac_touchscreen">ネイティブタッチスクリーン</string>
     <string name="settings_mac_trackpad">トラックパッド</string>

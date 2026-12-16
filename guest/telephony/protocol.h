@@ -40,15 +40,14 @@ enum idtl_msg_type {
   IDTL_MSG_HELLO = 0x0001,            // Guest -> Host: {"version":1,"capabilities":["status"]}
   IDTL_MSG_REQUEST_SNAPSHOT = 0x0002, // Guest -> Host: {}
 
-  // 0x01xx: Cellular status (Host -> Guest)
+  // 0x01xx: Cellular status (Host -> Guest; never carries real subscriber phone numbers or ICCIDs)
   // SIM_STATE: {"present":bool,"ready":bool,"slot":1,"dataReady":bool,
-  //   "carrierName":"...","operatorName":"...","mcc":"...","mnc":"...",
-  //   "isoCountry":"...","phoneNumber":"...","iccid":"..."}
+  //   "carrierName":"...","operatorName":"...","mcc":"...","mnc":"...","isoCountry":"..."}
   IDTL_MSG_SIM_STATE = 0x0101,
-  // SIGNAL_STATE: {"bars":0..4,"maxBars":4,"dbm":-95,"inService":bool,"emergencyOnly":bool,
-  //   "roaming":bool,"airplaneMode":bool}
+  // SIGNAL_STATE: {"bars":-1..4,"maxBars":4,"dbm":-95,"inService":bool,"emergencyOnly":bool,
+  //   "roaming":bool,"airplaneMode":bool}  (bars = -1 when unknown, 0..4 when measured)
   IDTL_MSG_SIGNAL_STATE = 0x0102,
-  // DATA_STATUS: {"attached":bool,"cellularDataPossible":bool,
+  // DATA_STATUS: {"attached":bool,"cellularDataPossible":bool,"mobileDataEnabled":bool,
   //   "networkType":"5G+"|"5G"|"LTE"|"4G"|"3G"|"E"|"GPRS"|"NONE",
   //   "androidNetworkType":int,"overrideNetworkType":int,"roaming":bool}
   IDTL_MSG_DATA_STATUS = 0x0103,
@@ -58,7 +57,7 @@ enum idtl_msg_type {
 bool idroid_telephony_send_frame(uint16_t type, uint16_t flags, const void *payload, uint32_t length);
 bool idroid_telephony_send_json(uint16_t type, const char *utf8_json);
 
-// Current SIM snapshot maintained by ct_xpc_service.m (read-only for other modules).
+// Current SIM status snapshot maintained by ct_xpc_service.m (read-only for other modules).
 struct idtl_sim_state {
   bool present;
   bool ready;
@@ -69,14 +68,12 @@ struct idtl_sim_state {
   char mcc[16];
   char mnc[16];
   char iso_country[16];
-  char phone_number[64];
-  char iccid[32];
 };
 
 void idroid_telephony_get_sim_state(struct idtl_sim_state *out);
 
 struct idtl_cell_state {
-  int bars;
+  int bars; // -1 = unknown, 0..4 = measured
   int max_bars;
   int dbm;
   bool in_service;
@@ -85,6 +82,7 @@ struct idtl_cell_state {
   bool airplane_mode;
   bool data_attached;
   bool cellular_data_possible;
+  bool mobile_data_enabled;
   char network_type[32];
 };
 

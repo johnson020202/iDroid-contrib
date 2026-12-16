@@ -6,7 +6,23 @@
 // Feeds live Android cellular status (from CellStatusMonitor via 0x01xx frames) into
 // SpringBoard's STTelephonyStateProvider and SystemStatus so the Status Bar and Control
 // Center reflect live signal bars, radio access technology (5G+/5G/LTE/4G/3G/E/GPRS),
-// carrier name, and airplane-mode / no-service transitions.
+// carrier name, mobile data setting, and airplane-mode / no-service transitions.
+//
+// Private interface assumptions (verified on iOS 27.2.1 / 24B156; all looked up dynamically
+// via NSClassFromString / NSProtocolFromString / respondsToSelector: so missing symbols
+// degrade quietly without crashing):
+//   - CoreTelephony.framework: NSXPC Mach service "com.apple.commcenter.coretelephony.xpc",
+//     protocols CTXPCServiceInterface & CoreTelephonyClientDelegateProxyInterface, model
+//     classes CTXPCServiceSubscriptionContext, CTXPCServiceSubscriptionInfo, CTXPCContextInfo,
+//     CTXPCContexts, CTServiceDescriptor, CTSignalStrengthInfo, CTDataStatus,
+//     CTRegistrationDisplayStatus, CTIMSRegistrationTransportInfo, CTMobileEquipmentInfoList,
+//     CTMobileEquipmentInfo, CTBootstrapState.
+//   - SystemStatus.framework: STTelephonyStatusDomainPublisher, STTelephonyStatusDomain,
+//     STMutableTelephonyStatusDomainData, STMutableTelephonyStatusDomainSIMInfo, and
+//     STTelephonyStatusDomainServiceStateDescription (probed at startup to avoid hardcoding
+//     service-state enum values across firmware updates).
+//   - Privacy boundary: subscriber phone numbers and ICCIDs are never read from Android;
+//     synthetic placeholders are used only where CoreTelephony structs require non-nil fields.
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -50,7 +66,7 @@ extern const char *_Block_signature(void *aBlock) __attribute__((weak_import));
 
 typedef struct {
   struct idtl_sim_state sim;
-  int bars;
+  int bars; // -1 = unknown, 0..4 = measured
   int max_bars;
   int dbm;
   bool in_service;
@@ -59,11 +75,15 @@ typedef struct {
   bool airplane_mode;
   bool data_attached;
   bool cellular_data_possible;
+  bool mobile_data_enabled;
   char network_type[32];
   int android_net_type;
   int override_net_type;
   bool has_snapshot;
 } CellState;
+
+static NSString *const kSyntheticIccid = @"89000000000000000001";
+static NSString *const kSyntheticImei = @"350000000000001";
 
 static dispatch_queue_t gStateQueue;
 static CellState gState;
@@ -86,13 +106,16 @@ static NSString *ct_const(const char *sym, NSString *fallback) {
 }
 
 static NSString *ct_reg_status_locked(void) {
+  if (gState.airplane_mode) {
+    return ct_const("kCTRegistrationStatusNotRegistered", @"kCTRegistrationStatusNotRegistered");
+  }
+  if (gState.emergency_only) {
+    return ct_const("kCTRegistrationStatusEmergencyOnly", @"kCTRegistrationStatusEmergencyOnly");
+  }
   if (gState.in_service) {
     return gState.roaming
                ? ct_const("kCTRegistrationStatusRegisteredRoaming", @"kCTRegistrationStatusRegisteredRoaming")
                : ct_const("kCTRegistrationStatusRegisteredHome", @"kCTRegistrationStatusRegisteredHome");
-  }
-  if (gState.emergency_only) {
-    return ct_const("kCTRegistrationStatusEmergencyOnly", @"kCTRegistrationStatusEmergencyOnly");
   }
   return ct_const("kCTRegistrationStatusNotRegistered", @"kCTRegistrationStatusNotRegistered");
 }
@@ -128,6 +151,7 @@ void idroid_telephony_get_cell_state(struct idtl_cell_state *out) {
     out->airplane_mode = gState.airplane_mode;
     out->data_attached = gState.data_attached;
     out->cellular_data_possible = gState.cellular_data_possible;
+    out->mobile_data_enabled = gState.mobile_data_enabled;
     strlcpy(out->network_type, gState.network_type, sizeof(out->network_type));
   });
 }
@@ -209,9 +233,6 @@ static id build_subscription_context_locked(void) {
 
   safe_set_obj(ctx, @"setLabelID:", gSimUUID.UUIDString);
   safe_set_obj(ctx, @"setLabel:", cstr_to_ns(gState.sim.carrier_name, @"Primary"));
-  if (gState.sim.phone_number[0]) {
-    safe_set_obj(ctx, @"setPhoneNumber:", cstr_to_ns(gState.sim.phone_number, @""));
-  }
   safe_set_obj(ctx, @"setUserDefaultVoice:", @YES);
   safe_set_obj(ctx, @"setUserDataPreferred:", @YES);
   safe_set_bool(ctx, @"setIsSimPresent:", gState.sim.present ? YES : NO);
@@ -261,9 +282,6 @@ static id build_context_info_locked(void) {
 
   safe_set_obj(info, @"setLabelID:", gSimUUID.UUIDString);
   safe_set_obj(info, @"setLabel:", cstr_to_ns(gState.sim.carrier_name, @"Primary"));
-  if (gState.sim.phone_number[0]) {
-    safe_set_obj(info, @"setPhoneNumber:", cstr_to_ns(gState.sim.phone_number, @""));
-  }
   safe_set_bool(info, @"setIsSimPresent:", gState.sim.present ? YES : NO);
   safe_set_bool(info, @"setIsSimGood:", gState.sim.ready ? YES : NO);
   safe_set_bool(info, @"setIsSimHidden:", NO);
@@ -315,7 +333,7 @@ static id build_signal_strength_locked(void) {
   Class cls = NSClassFromString(@"CTSignalStrengthInfo");
   if (!cls) return nil;
   id info = [cls new];
-  int bars = gState.in_service ? gState.bars : 0;
+  int bars = (gState.in_service && gState.bars >= 0) ? gState.bars : 0;
   int maxBars = gState.max_bars > 0 ? gState.max_bars : 4;
   safe_set_obj(info, @"setBars:", @(bars));
   safe_set_obj(info, @"setDisplayBars:", @(bars));
@@ -362,23 +380,26 @@ static id build_data_status_locked(void) {
   if (!cls) return nil;
   id ds = [cls new];
   int ind = 0, ovr = 0, rat = 0;
-  if (gState.in_service && gState.data_attached) {
+  bool dataPossible = gState.in_service && !gState.airplane_mode && gState.mobile_data_enabled &&
+                      gState.cellular_data_possible;
+  bool dataAttached = dataPossible && gState.data_attached;
+  if (dataAttached) {
     map_ct_data_indicators(gState.network_type, &ind, &ovr, &rat);
   }
-  safe_set_bool(ds, @"setAttached:", gState.data_attached ? YES : NO);
-  safe_set_bool(ds, @"setCellularDataPossible:", gState.cellular_data_possible ? YES : NO);
+  safe_set_bool(ds, @"setAttached:", dataAttached ? YES : NO);
+  safe_set_bool(ds, @"setCellularDataPossible:", dataPossible ? YES : NO);
   safe_set_bool(ds, @"setRoamAllowed:", YES);
   safe_set_bool(ds, @"setInHomeCountry:", gState.roaming ? NO : YES);
   safe_set_int(ds, @"setIndicator:", ind);
   safe_set_int(ds, @"setIndicatorOverride:", ovr);
   safe_set_int(ds, @"setRadioTechnology:", rat);
-  safe_set_int(ds, @"setDataMode:", gState.data_attached ? 2 : 0);
+  safe_set_int(ds, @"setDataMode:", dataAttached ? 2 : 0);
   safe_set_bool(ds, @"setDataSim:", YES);
   safe_set_bool(ds, @"setIsBootstrap:", NO);
   safe_set_bool(ds, @"setBootstrap:", NO);
-  safe_set_uint(ds, @"setActiveContexts:", gState.data_attached ? 1 : 0);
+  safe_set_uint(ds, @"setActiveContexts:", dataAttached ? 1 : 0);
   static BOOL loggedDsOnce = NO;
-  if (!loggedDsOnce && gState.data_attached) {
+  if (!loggedDsOnce && dataAttached) {
     loggedDsOnce = YES;
     NSLog(@"idroid-telephonyd: built CTDataStatus: %@", ds);
   }
@@ -419,33 +440,18 @@ static id build_mobile_equipment_info_list_locked(void) {
   Class infoCls = NSClassFromString(@"CTMobileEquipmentInfo");
   if (!listCls || !infoCls) return nil;
   id info = [infoCls new];
-  NSString *iccid = cstr_to_ns(gState.sim.iccid, @"89000000000000000001");
   NSString *imsi = [NSString stringWithFormat:@"%@%@0000000001",
                     cstr_to_ns(gState.sim.mcc, @"310"), cstr_to_ns(gState.sim.mnc, @"410")];
   safe_set_int(info, @"setSlotId:", 1);
-  safe_set_obj(info, @"setCurrentMobileId:", @"350000000000001");
+  safe_set_obj(info, @"setCurrentMobileId:", kSyntheticImei);
   safe_set_obj(info, @"setCurrentSubscriberId:", imsi);
-  safe_set_obj(info, @"setIMEI:", @"350000000000001");
-  safe_set_obj(info, @"setICCID:", iccid);
-  safe_set_obj(info, @"setEffectiveICCID:", iccid);
+  safe_set_obj(info, @"setIMEI:", kSyntheticImei);
+  safe_set_obj(info, @"setICCID:", kSyntheticIccid);
+  safe_set_obj(info, @"setEffectiveICCID:", kSyntheticIccid);
   safe_set_obj(info, @"setIMSI:", imsi);
   id list = [listCls new];
   safe_set_obj(list, @"setMeInfoList:", @[ info ]);
   return list;
-}
-
-static id build_phone_number_info_locked(void) {
-  Class cls = NSClassFromString(@"CTPhoneNumberInfo");
-  if (!cls) return nil;
-  id info = [cls new];
-  NSString *num = cstr_to_ns(gState.sim.phone_number, @"");
-  safe_set_obj(info, @"setNumber:", num);
-  safe_set_obj(info, @"setDisplayPhoneNumber:", num);
-  safe_set_obj(info, @"setLabel:", cstr_to_ns(gState.sim.carrier_name, @"Primary"));
-  safe_set_bool(info, @"setIsPresent:", num.length > 0);
-  safe_set_bool(info, @"setIsEditable:", NO);
-  safe_set_bool(info, @"setIsRead:", YES);
-  return info;
 }
 
 // ---------------------------------------------------------------------------
@@ -548,7 +554,7 @@ static void init_system_status_publisher(void) {
           NSLog(@"idroid-telephonyd: observed STTelephonyStatusDomainData (#%d): %@",
                 logCount, domainData);
         }
-        if (!gState.has_snapshot || !gState.in_service || gState.bars <= 0) return;
+        if (!gState.has_snapshot || !gState.in_service || gState.emergency_only || gState.airplane_mode) return;
         SEL simOneSel = NSSelectorFromString(@"SIMOneInfo");
         id simOne = [domainData respondsToSelector:simOneSel]
                         ? ((id (*)(id, SEL))objc_msgSend)(domainData, simOneSel)
@@ -569,7 +575,8 @@ static void init_system_status_publisher(void) {
         } else if (simOne && [simOne respondsToSelector:bootSel2]) {
           curBootstrap = ((BOOL (*)(id, SEL))objc_msgSend)(simOne, bootSel2);
         }
-        if (curSvc != gStSvcRegistered || curBars == 0 || curBootstrap) {
+        BOOL barsDegraded = (gState.bars > 0 && curBars == 0);
+        if (curSvc != gStSvcRegistered || barsDegraded || curBootstrap) {
           static uint64_t lastReassertNs = 0;
           uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
           if (now - lastReassertNs > 500000000ULL) {
@@ -591,16 +598,17 @@ static id build_telephony_domain_data_locked(void) {
   if (!dataCls || !simCls) return nil;
 
   BOOL simPresent = gState.sim.present ? YES : NO;
-  BOOL inService = gState.in_service ? YES : NO;
-  BOOL emergency = gState.emergency_only ? YES : NO;
-  NSUInteger bars = (NSUInteger)(inService ? gState.bars : 0);
+  BOOL airplane = gState.airplane_mode ? YES : NO;
+  BOOL emergency = (!airplane && gState.emergency_only) ? YES : NO;
+  BOOL inService = (!airplane && !emergency && gState.in_service) ? YES : NO;
+  NSUInteger bars = (NSUInteger)((inService && gState.bars >= 0) ? gState.bars : 0);
   NSUInteger maxBars = (NSUInteger)(gState.max_bars > 0 ? gState.max_bars : 4);
-  NSUInteger dataNet = (inService && gState.data_attached)
+  NSUInteger dataNet = (inService && gState.mobile_data_enabled && gState.data_attached)
                            ? map_st_data_network_type(gState.network_type)
                            : 0;
   NSString *carrier = cstr_to_ns(gState.sim.carrier_name, @"");
   NSString *shortLbl = carrier.length > 0 ? [carrier substringToIndex:1] : @"P";
-  NSUInteger svcState = inService ? gStSvcRegistered : (emergency ? gStSvcEmergency : gStSvcNoService);
+  NSUInteger svcState = emergency ? gStSvcEmergency : (inService ? gStSvcRegistered : gStSvcNoService);
 
   id mutableData = [dataCls new];
   safe_set_bool(mutableData, @"setCellularRadioCapabilityEnabled:", YES);
@@ -870,7 +878,7 @@ static id default_carrier_bundle_value(NSString *key) {
   (void)context;
   dispatch_async(gStateQueue, ^{
     NSString *rat = nil;
-    if (gState.in_service && gState.data_attached) {
+    if (gState.in_service && !gState.airplane_mode && gState.mobile_data_enabled && gState.data_attached) {
       if (!strcmp(gState.network_type, "5G+") || !strcmp(gState.network_type, "5G")) {
         rat = @"CTRadioAccessTechnologyNR";
       } else if (!strcmp(gState.network_type, "LTE")) {
@@ -1023,7 +1031,11 @@ static id default_carrier_bundle_value(NSString *key) {
 - (void)copyIsDataAttached:(id)context completion:(void (^)(BOOL, NSError *))completion {
   (void)context;
   dispatch_async(gStateQueue, ^{
-    if (completion) completion(gState.data_attached ? YES : NO, nil);
+    BOOL attached = (gState.in_service && !gState.airplane_mode &&
+                     gState.mobile_data_enabled && gState.data_attached)
+                        ? YES
+                        : NO;
+    if (completion) completion(attached, nil);
   });
 }
 
@@ -1139,17 +1151,12 @@ static id default_carrier_bundle_value(NSString *key) {
 
 - (void)copySIMIdentity:(id)context completion:(void (^)(NSString *, NSError *))completion {
   (void)context;
-  dispatch_async(gStateQueue, ^{
-    if (completion) completion(cstr_to_ns(gState.sim.iccid, @"89000000000000000001"), nil);
-  });
+  if (completion) completion(kSyntheticIccid, nil);
 }
 
 - (void)getPhoneNumber:(id)context completion:(void (^)(id, NSError *))completion {
   (void)context;
-  dispatch_async(gStateQueue, ^{
-    id info = build_phone_number_info_locked();
-    if (completion) completion(info, nil);
-  });
+  if (completion) completion(nil, enotsup_error(@"Phone number unavailable"));
 }
 
 - (void)getPhoneNumberWithCompletion:(id)context completion:(void (^)(id, NSError *))completion {
@@ -1388,12 +1395,11 @@ void idroid_ct_xpc_init(void) {
   gSimUUID = [[NSUUID alloc] initWithUUIDString:@"D27A0001-0001-4000-8000-000000000001"];
   gClients = [NSMutableSet set];
 
-  // Sensible defaults before the first Android status snapshot arrives so early boot
-  // clients (SpringBoard / PCPersistentInterfaceManager) see a valid slot-1 context.
+  // Start unavailable until Android sends an authorized status snapshot so permission-denied
+  // launches never report a ready SIM or active mobile data.
   memset(&gState, 0, sizeof(gState));
   gState.sim.slot = 1;
-  gState.sim.present = true;
-  gState.sim.ready = true;
+  gState.bars = -1;
   gState.max_bars = 4;
   strlcpy(gState.sim.iso_country, "us", sizeof(gState.sim.iso_country));
   strlcpy(gState.network_type, "NONE", sizeof(gState.network_type));
@@ -1442,25 +1448,35 @@ void idroid_ct_xpc_handle_frame(uint16_t type, uint16_t flags, const uint8_t *pa
       copy_json_str(json, @"mcc", gState.sim.mcc, sizeof(gState.sim.mcc));
       copy_json_str(json, @"mnc", gState.sim.mnc, sizeof(gState.sim.mnc));
       copy_json_str(json, @"isoCountry", gState.sim.iso_country, sizeof(gState.sim.iso_country));
-      copy_json_str(json, @"phoneNumber", gState.sim.phone_number, sizeof(gState.sim.phone_number));
-      copy_json_str(json, @"iccid", gState.sim.iccid, sizeof(gState.sim.iccid));
       simChg = YES;
       NSLog(@"idroid-telephonyd: SIM present=%d ready=%d carrier='%s' mcc=%s mnc=%s",
             gState.sim.present, gState.sim.ready, gState.sim.carrier_name,
             gState.sim.mcc, gState.sim.mnc);
     } else if (type == IDTL_MSG_SIGNAL_STATE) {
-      gState.bars = [json[@"bars"] intValue];
+      id barsVal = json[@"bars"];
+      gState.bars = [barsVal isKindOfClass:[NSNumber class]] ? [barsVal intValue] : -1;
       gState.max_bars = [json[@"maxBars"] intValue] ?: 4;
       gState.dbm = [json[@"dbm"] intValue];
-      gState.in_service = [json[@"inService"] boolValue];
-      gState.emergency_only = [json[@"emergencyOnly"] boolValue];
-      gState.roaming = [json[@"roaming"] boolValue];
       gState.airplane_mode = [json[@"airplaneMode"] boolValue];
+      bool rawEmergency = [json[@"emergencyOnly"] boolValue];
+      bool rawInService = [json[@"inService"] boolValue];
+      if (gState.airplane_mode) {
+        gState.emergency_only = false;
+        gState.in_service = false;
+      } else if (rawEmergency) {
+        gState.emergency_only = true;
+        gState.in_service = false;
+      } else {
+        gState.emergency_only = false;
+        gState.in_service = rawInService;
+      }
+      gState.roaming = gState.in_service && [json[@"roaming"] boolValue];
       sigChg = YES;
     } else if (type == IDTL_MSG_DATA_STATUS) {
       gState.data_attached = [json[@"attached"] boolValue];
       gState.cellular_data_possible = [json[@"cellularDataPossible"] boolValue];
-      gState.roaming = [json[@"roaming"] boolValue];
+      gState.mobile_data_enabled = [json[@"mobileDataEnabled"] boolValue];
+      gState.roaming = gState.in_service && [json[@"roaming"] boolValue];
       gState.android_net_type = [json[@"androidNetworkType"] intValue];
       gState.override_net_type = [json[@"overrideNetworkType"] intValue];
       copy_json_str(json, @"networkType", gState.network_type, sizeof(gState.network_type));

@@ -3,14 +3,22 @@
 package dev.idroid.panel;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
 import android.content.BroadcastReceiver;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.database.ContentObserver;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.telephony.CellSignalStrength;
+import android.telephony.PhoneStateListener;
 import android.telephony.ServiceState;
 import android.telephony.SignalStrength;
 import android.telephony.SubscriptionInfo;
@@ -23,17 +31,20 @@ import android.util.Log;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Mirrors Android's live cellular SIM, signal strength (0..4 bars), carrier name,
- * service state, and data radio access technology (5G+/5G/LTE/4G/3G/E/GPRS) over
- * TelephonyLink (0x01xx frames) so SpringBoard's native Status Bar and Control Center
- * reflect live cellular status.
+ * Mirrors Android's live cellular SIM state, signal strength (0..4 bars), carrier name,
+ * service state, mobile data setting, and radio access technology (5G+/5G/LTE/4G/3G/E/GPRS)
+ * over TelephonyLink (0x01xx frames) so SpringBoard's Status Bar and Control Center reflect
+ * live cellular status.
+ *
+ * Strictly gated on READ_PHONE_STATE: when permission is absent or revoked, no cellular
+ * listeners are registered and an unavailable snapshot is sent to the guest. Never reads or
+ * transmits subscriber phone numbers or ICCIDs.
  */
 final class CellStatusMonitor implements TelephonyLink.FrameHandler {
     private static final String TAG = "iDroidCellStatus";
@@ -44,26 +55,23 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
 
     private final Context app;
     private final Object lock = new Object();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService exec = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "cell-status");
         t.setDaemon(true);
         return t;
     });
 
+    // Guarded by lock.
+    private final CellStatusState state = new CellStatusState();
     private boolean started;
-    private Object telephonyCallback; // TelephonyCallback on API 31+
+    private boolean globalListenersRegistered;
+    private boolean subBound;
+    private Object subCallback;        // TelephonyCallback (API 31+) or PhoneStateListener (API 26-30)
+    private TelephonyManager subCallbackTm;
+    private ContentObserver mobileDataObserver;
     private SubscriptionManager.OnSubscriptionsChangedListener subListener;
     private BroadcastReceiver receiver;
-
-    // Cached live state (guarded by lock)
-    private int bars = 0;
-    private int dbm = -120;
-    private int serviceState = ServiceState.STATE_OUT_OF_SERVICE;
-    private boolean roaming = false;
-    private String operatorAlpha = "";
-    private String operatorNumeric = "";
-    private int networkType = TelephonyManager.NETWORK_TYPE_UNKNOWN;
-    private int overrideNetworkType = TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NONE;
 
     private String lastSimJson;
     private String lastSignalJson;
@@ -79,16 +87,11 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
     }
 
     static String[] missingPermissions(Context c) {
-        List<String> missing = new ArrayList<>(2);
         if (c.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
                 != PackageManager.PERMISSION_GRANTED) {
-            missing.add(Manifest.permission.READ_PHONE_STATE);
+            return new String[]{Manifest.permission.READ_PHONE_STATE};
         }
-        if (c.checkSelfPermission(Manifest.permission.READ_PHONE_NUMBERS)
-                != PackageManager.PERMISSION_GRANTED) {
-            missing.add(Manifest.permission.READ_PHONE_NUMBERS);
-        }
-        return missing.toArray(new String[0]);
+        return new String[0];
     }
 
     static synchronized void start(Context c) {
@@ -100,13 +103,13 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
         if (instance != null) instance.shutdown();
     }
 
-    /** Re-queries TelephonyManager (e.g., right after runtime permissions are granted). */
+    /** Re-checks permission and re-queries TelephonyManager (e.g., after Settings permission change). */
     static void refresh() {
         CellStatusMonitor cur;
         synchronized (CellStatusMonitor.class) {
             cur = instance;
         }
-        if (cur != null) cur.rebindAndPublish();
+        if (cur != null) cur.reconcileAndPublish(true);
     }
 
     private void begin() {
@@ -118,157 +121,218 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
             lastDataJson = null;
         }
         TelephonyLink.registerHandler(TelephonyLink.DOMAIN_STATUS, this);
-        registerListeners();
-        exec.execute(() -> publishAll(true));
+        exec.execute(() -> syncStateAndPublish(true));
     }
 
     private void shutdown() {
         synchronized (lock) {
             if (!started) return;
             started = false;
+            state.reset();
+            lastSimJson = null;
+            lastSignalJson = null;
+            lastDataJson = null;
         }
         TelephonyLink.registerHandler(TelephonyLink.DOMAIN_STATUS, null);
-        unregisterListeners();
+        unregisterSubscriptionCallbacks();
+        unregisterGlobalListeners();
     }
 
-    private void rebindAndPublish() {
+    private void reconcileAndPublish(boolean force) {
         synchronized (lock) {
             if (!started) return;
         }
-        unregisterListeners();
-        registerListeners();
-        exec.execute(() -> publishAll(true));
+        exec.execute(() -> syncStateAndPublish(force));
     }
 
-    private TelephonyManager activeTelephonyManager() {
-        TelephonyManager tm = app.getSystemService(TelephonyManager.class);
-        if (tm == null) return null;
+    private boolean hasPhoneStatePermission() {
+        return app.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private int resolveDefaultSubId() {
         int subId = SubscriptionManager.getDefaultDataSubscriptionId();
         if (!SubscriptionManager.isValidSubscriptionId(subId)) {
             subId = SubscriptionManager.getDefaultVoiceSubscriptionId();
         }
+        return SubscriptionManager.isValidSubscriptionId(subId) ? subId : CellStatusState.INVALID_SUB_ID;
+    }
+
+    private TelephonyManager telephonyManagerForSub(int subId) {
+        TelephonyManager tm = app.getSystemService(TelephonyManager.class);
+        if (tm == null) return null;
         if (SubscriptionManager.isValidSubscriptionId(subId)) {
             return tm.createForSubscriptionId(subId);
         }
         return tm;
     }
 
-    private void registerListeners() {
-        TelephonyManager tm = activeTelephonyManager();
-        if (tm != null && Build.VERSION.SDK_INT >= 31) {
-            registerApi31Callback(tm);
+    /**
+     * Reconciles permission state, global listeners, and the active default data subscription
+     * before publishing a snapshot. Runs on {@link #exec}.
+     */
+    private void syncStateAndPublish(boolean force) {
+        synchronized (lock) {
+            if (!started) return;
+        }
+        boolean granted = hasPhoneStatePermission();
+        if (!granted) {
+            boolean wasGranted;
+            synchronized (lock) {
+                wasGranted = state.isPermissionGranted();
+                state.setPermissionGranted(false);
+            }
+            unregisterSubscriptionCallbacks();
+            unregisterGlobalListeners();
+            publishSnapshot(CellStatusState.Snapshot.unavailable(), force || wasGranted);
+            return;
+        }
+
+        int desiredSubId = resolveDefaultSubId();
+        boolean needGlobal;
+        boolean needRebind;
+        long gen;
+        synchronized (lock) {
+            if (!started) return;
+            boolean permChanged = state.setPermissionGranted(true);
+            needGlobal = !globalListenersRegistered;
+            needRebind = permChanged || !subBound || desiredSubId != state.activeSubId();
+            if (needRebind) {
+                subBound = true;
+                gen = state.switchSubscription(desiredSubId);
+            } else {
+                gen = state.generation();
+            }
+        }
+
+        if (needGlobal) {
+            registerGlobalListeners();
+        }
+        if (needRebind) {
+            unregisterSubscriptionCallbacks(false);
+            registerSubscriptionCallbacks(desiredSubId, gen);
+        }
+        publishLive(desiredSubId, force || needRebind);
+    }
+
+    private void registerGlobalListeners() {
+        synchronized (lock) {
+            if (!started || !state.isPermissionGranted() || globalListenersRegistered) return;
+            globalListenersRegistered = true;
         }
 
         SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
         if (sm != null) {
-            SubscriptionManager.OnSubscriptionsChangedListener listener =
-                    new SubscriptionManager.OnSubscriptionsChangedListener() {
-                        @Override
-                        public void onSubscriptionsChanged() {
-                            exec.execute(() -> publishAll(false));
-                        }
-                    };
-            try {
-                sm.addOnSubscriptionsChangedListener(exec, listener);
-                synchronized (lock) {
-                    subListener = listener;
-                }
-            } catch (SecurityException e) {
-                Log.w(TAG, "Subscription listener requires READ_PHONE_STATE");
+            if (Build.VERSION.SDK_INT >= 30) {
+                registerSubListenerApi30(sm);
+            } else {
+                registerSubListenerLegacy(sm);
             }
         }
 
         BroadcastReceiver r = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                exec.execute(() -> publishAll(false));
+                reconcileAndPublish(false);
             }
         };
         IntentFilter f = new IntentFilter();
         f.addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED);
         f.addAction("android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED");
         f.addAction("android.intent.action.ACTION_DEFAULT_VOICE_SUBSCRIPTION_CHANGED");
-        if (Build.VERSION.SDK_INT >= 33) {
-            app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            app.registerReceiver(r, f);
-        }
-        synchronized (lock) {
-            receiver = r;
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                app.registerReceiver(r, f);
+            }
+            synchronized (lock) {
+                if (!started || !state.isPermissionGranted()) {
+                    try { app.unregisterReceiver(r); } catch (IllegalArgumentException ignored) { }
+                } else {
+                    receiver = r;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot register cellular status broadcast receiver", e);
         }
     }
 
-    private void registerApi31Callback(TelephonyManager tm) {
-        if (Build.VERSION.SDK_INT < 31) return;
-        class Callback extends TelephonyCallback implements
-                TelephonyCallback.SignalStrengthsListener,
-                TelephonyCallback.ServiceStateListener,
-                TelephonyCallback.DisplayInfoListener {
-            @Override
-            public void onSignalStrengthsChanged(SignalStrength s) {
-                updateSignal(s);
-            }
-
-            @Override
-            public void onServiceStateChanged(ServiceState ss) {
-                updateServiceState(ss);
-            }
-
-            @Override
-            public void onDisplayInfoChanged(TelephonyDisplayInfo info) {
-                updateDisplayInfo(info);
-            }
-        }
-        Callback cb = new Callback();
+    @TargetApi(30)
+    private void registerSubListenerApi30(SubscriptionManager sm) {
+        SubscriptionManager.OnSubscriptionsChangedListener listener =
+                new SubscriptionManager.OnSubscriptionsChangedListener() {
+                    @Override
+                    public void onSubscriptionsChanged() {
+                        reconcileAndPublish(false);
+                    }
+                };
         try {
-            tm.registerTelephonyCallback(exec, cb);
+            sm.addOnSubscriptionsChangedListener(exec, listener);
             synchronized (lock) {
-                telephonyCallback = cb;
+                if (!started || !state.isPermissionGranted()) {
+                    try { sm.removeOnSubscriptionsChangedListener(listener); } catch (RuntimeException ignored) { }
+                } else {
+                    subListener = listener;
+                }
             }
         } catch (SecurityException e) {
-            Log.w(TAG, "Full TelephonyCallback requires READ_PHONE_STATE; falling back to signal-only");
-            class SignalOnly extends TelephonyCallback implements TelephonyCallback.SignalStrengthsListener {
-                @Override
-                public void onSignalStrengthsChanged(SignalStrength s) {
-                    updateSignal(s);
-                }
-            }
-            SignalOnly scb = new SignalOnly();
-            try {
-                tm.registerTelephonyCallback(exec, scb);
-                synchronized (lock) {
-                    telephonyCallback = scb;
-                }
-            } catch (SecurityException ignored) { }
+            Log.w(TAG, "Subscription listener requires READ_PHONE_STATE");
         }
     }
 
-    private void unregisterListeners() {
-        Object cb;
+    @SuppressWarnings("deprecation")
+    private void registerSubListenerLegacy(SubscriptionManager sm) {
+        // On API 26-29, OnSubscriptionsChangedListener creates an internal Handler on the
+        // calling thread's Looper; construct and register it on the main Looper.
+        mainHandler.post(() -> {
+            synchronized (lock) {
+                if (!started || !state.isPermissionGranted() || subListener != null) return;
+            }
+            SubscriptionManager.OnSubscriptionsChangedListener listener =
+                    new SubscriptionManager.OnSubscriptionsChangedListener() {
+                        @Override
+                        public void onSubscriptionsChanged() {
+                            reconcileAndPublish(false);
+                        }
+                    };
+            try {
+                sm.addOnSubscriptionsChangedListener(listener);
+                synchronized (lock) {
+                    if (!started || !state.isPermissionGranted()) {
+                        try { sm.removeOnSubscriptionsChangedListener(listener); } catch (RuntimeException ignored) { }
+                    } else {
+                        subListener = listener;
+                    }
+                }
+            } catch (SecurityException e) {
+                Log.w(TAG, "Legacy subscription listener requires READ_PHONE_STATE");
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Cannot register legacy subscription listener", e);
+            }
+        });
+    }
+
+    private void unregisterGlobalListeners() {
         SubscriptionManager.OnSubscriptionsChangedListener sl;
         BroadcastReceiver r;
         synchronized (lock) {
-            cb = telephonyCallback;
-            telephonyCallback = null;
+            globalListenersRegistered = false;
             sl = subListener;
             subListener = null;
             r = receiver;
             receiver = null;
         }
-        if (cb != null && Build.VERSION.SDK_INT >= 31) {
-            TelephonyManager tm = app.getSystemService(TelephonyManager.class);
-            if (tm != null) {
-                try {
-                    tm.unregisterTelephonyCallback((TelephonyCallback) cb);
-                } catch (RuntimeException ignored) { }
-            }
-        }
         if (sl != null) {
             SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
             if (sm != null) {
-                try {
-                    sm.removeOnSubscriptionsChangedListener(sl);
-                } catch (RuntimeException ignored) { }
+                if (Build.VERSION.SDK_INT >= 30) {
+                    try { sm.removeOnSubscriptionsChangedListener(sl); } catch (RuntimeException ignored) { }
+                } else {
+                    mainHandler.post(() -> {
+                        try { sm.removeOnSubscriptionsChangedListener(sl); } catch (RuntimeException ignored) { }
+                    });
+                }
             }
         }
         if (r != null) {
@@ -278,10 +342,187 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
         }
     }
 
-    private void updateSignal(SignalStrength s) {
+    private void registerSubscriptionCallbacks(int subId, long gen) {
+        TelephonyManager tm = telephonyManagerForSub(subId);
+        if (tm != null) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                registerApi31Callback(tm, subId, gen);
+            } else {
+                registerLegacyPhoneStateListener(tm, subId, gen);
+            }
+        }
+        registerMobileDataObserver(subId, gen);
+    }
+
+    @TargetApi(31)
+    private void registerApi31Callback(TelephonyManager tm, int subId, long gen) {
+        class Callback extends TelephonyCallback implements
+                TelephonyCallback.SignalStrengthsListener,
+                TelephonyCallback.ServiceStateListener,
+                TelephonyCallback.DisplayInfoListener,
+                TelephonyCallback.UserMobileDataStateListener {
+            @Override
+            public void onSignalStrengthsChanged(SignalStrength s) {
+                handleSignalStrength(subId, gen, s);
+            }
+
+            @Override
+            public void onServiceStateChanged(ServiceState ss) {
+                handleServiceState(subId, gen, ss);
+            }
+
+            @Override
+            public void onDisplayInfoChanged(TelephonyDisplayInfo info) {
+                if (info == null) return;
+                handleDisplayInfo(subId, gen, info.getNetworkType(), info.getOverrideNetworkType());
+            }
+
+            @Override
+            public void onUserMobileDataStateChanged(boolean enabled) {
+                handleMobileDataCallback(subId, gen, enabled);
+            }
+        }
+        Callback cb = new Callback();
+        try {
+            tm.registerTelephonyCallback(exec, cb);
+            synchronized (lock) {
+                if (!started || !state.isPermissionGranted() || state.generation() != gen) {
+                    try { tm.unregisterTelephonyCallback(cb); } catch (RuntimeException ignored) { }
+                } else {
+                    subCallback = cb;
+                    subCallbackTm = tm;
+                }
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "TelephonyCallback denied despite READ_PHONE_STATE check", e);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot register TelephonyCallback", e);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void registerLegacyPhoneStateListener(TelephonyManager tm, int subId, long gen) {
+        // On API 26-30, PhoneStateListener requires a thread with a prepared Looper.
+        mainHandler.post(() -> {
+            synchronized (lock) {
+                if (!started || !state.isPermissionGranted() || state.generation() != gen) return;
+            }
+            PhoneStateListener psl = new PhoneStateListener() {
+                @Override
+                public void onSignalStrengthsChanged(SignalStrength s) {
+                    exec.execute(() -> handleSignalStrength(subId, gen, s));
+                }
+
+                @Override
+                public void onServiceStateChanged(ServiceState ss) {
+                    exec.execute(() -> handleServiceState(subId, gen, ss));
+                }
+
+                @Override
+                public void onDataConnectionStateChanged(int dataState, int networkType) {
+                    exec.execute(() -> handleDisplayInfo(subId, gen, networkType, CellStatusState.OVERRIDE_NONE));
+                }
+            };
+            int events = PhoneStateListener.LISTEN_SIGNAL_STRENGTHS
+                    | PhoneStateListener.LISTEN_SERVICE_STATE
+                    | PhoneStateListener.LISTEN_DATA_CONNECTION_STATE;
+            try {
+                tm.listen(psl, events);
+                synchronized (lock) {
+                    if (!started || !state.isPermissionGranted() || state.generation() != gen) {
+                        try { tm.listen(psl, PhoneStateListener.LISTEN_NONE); } catch (RuntimeException ignored) { }
+                    } else {
+                        subCallback = psl;
+                        subCallbackTm = tm;
+                    }
+                }
+            } catch (SecurityException e) {
+                Log.w(TAG, "PhoneStateListener denied despite READ_PHONE_STATE check", e);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Cannot register legacy PhoneStateListener", e);
+            }
+        });
+    }
+
+    private void registerMobileDataObserver(int subId, long gen) {
+        ContentResolver cr = app.getContentResolver();
+        if (cr == null) return;
+        ContentObserver obs = new ContentObserver(mainHandler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                exec.execute(() -> {
+                    synchronized (lock) {
+                        if (!started || !state.isPermissionGranted() || state.generation() != gen) return;
+                    }
+                    publishLive(subId, false);
+                });
+            }
+        };
+        try {
+            Uri globalUri = Settings.Global.getUriFor("mobile_data");
+            if (globalUri != null) cr.registerContentObserver(globalUri, false, obs);
+            if (SubscriptionManager.isValidSubscriptionId(subId)) {
+                Uri subUri = Settings.Global.getUriFor("mobile_data" + subId);
+                if (subUri != null) cr.registerContentObserver(subUri, false, obs);
+            }
+            synchronized (lock) {
+                if (!started || !state.isPermissionGranted() || state.generation() != gen) {
+                    try { cr.unregisterContentObserver(obs); } catch (RuntimeException ignored) { }
+                } else {
+                    mobileDataObserver = obs;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot register mobile_data observer", e);
+        }
+    }
+
+    private void unregisterSubscriptionCallbacks() {
+        unregisterSubscriptionCallbacks(true);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void unregisterSubscriptionCallbacks(boolean clearBound) {
+        Object cb;
+        TelephonyManager tm;
+        ContentObserver obs;
+        synchronized (lock) {
+            if (clearBound) subBound = false;
+            cb = subCallback;
+            subCallback = null;
+            tm = subCallbackTm;
+            subCallbackTm = null;
+            obs = mobileDataObserver;
+            mobileDataObserver = null;
+        }
+        if (cb != null && tm != null) {
+            if (Build.VERSION.SDK_INT >= 31 && cb instanceof TelephonyCallback) {
+                try {
+                    tm.unregisterTelephonyCallback((TelephonyCallback) cb);
+                } catch (RuntimeException ignored) { }
+            } else if (cb instanceof PhoneStateListener) {
+                final PhoneStateListener psl = (PhoneStateListener) cb;
+                mainHandler.post(() -> {
+                    try {
+                        tm.listen(psl, PhoneStateListener.LISTEN_NONE);
+                    } catch (RuntimeException ignored) { }
+                });
+            }
+        }
+        if (obs != null) {
+            ContentResolver cr = app.getContentResolver();
+            if (cr != null) {
+                try {
+                    cr.unregisterContentObserver(obs);
+                } catch (RuntimeException ignored) { }
+            }
+        }
+    }
+
+    private void handleSignalStrength(int subId, long gen, SignalStrength s) {
         if (s == null) return;
         int lvl = Math.max(0, Math.min(4, s.getLevel()));
-        int measuredDbm = -120;
+        int measuredDbm = CellStatusState.DEFAULT_DBM;
         if (Build.VERSION.SDK_INT >= 29) {
             List<CellSignalStrength> cells = s.getCellSignalStrengths();
             if (cells != null && !cells.isEmpty()) {
@@ -289,34 +530,42 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
                 if (v < 0 && v > -150) measuredDbm = v;
             }
         }
+        boolean accepted;
         synchronized (lock) {
-            bars = lvl;
-            dbm = measuredDbm;
+            accepted = state.onSignalStrength(subId, gen, lvl, measuredDbm);
         }
-        publishAll(false);
+        if (accepted) publishLive(subId, false);
     }
 
-    private void updateServiceState(ServiceState ss) {
+    private void handleServiceState(int subId, long gen, ServiceState ss) {
         if (ss == null) return;
+        boolean accepted;
         synchronized (lock) {
-            serviceState = ss.getState();
-            roaming = ss.getRoaming();
-            String alpha = ss.getOperatorAlphaShort();
-            if (alpha == null || alpha.isEmpty()) alpha = ss.getOperatorAlphaLong();
-            if (alpha != null) operatorAlpha = alpha;
-            String num = ss.getOperatorNumeric();
-            if (num != null) operatorNumeric = num;
+            accepted = state.onServiceState(
+                    subId, gen,
+                    ss.getState(),
+                    ss.getRoaming(),
+                    ss.getOperatorAlphaShort(),
+                    ss.getOperatorAlphaLong(),
+                    ss.getOperatorNumeric());
         }
-        publishAll(false);
+        if (accepted) publishLive(subId, false);
     }
 
-    private void updateDisplayInfo(TelephonyDisplayInfo info) {
-        if (info == null) return;
+    private void handleDisplayInfo(int subId, long gen, int netType, int overrideType) {
+        boolean accepted;
         synchronized (lock) {
-            networkType = info.getNetworkType();
-            overrideNetworkType = info.getOverrideNetworkType();
+            accepted = state.onDisplayInfo(subId, gen, netType, overrideType);
         }
-        publishAll(false);
+        if (accepted) publishLive(subId, false);
+    }
+
+    private void handleMobileDataCallback(int subId, long gen, boolean enabled) {
+        boolean accepted;
+        synchronized (lock) {
+            accepted = state.onMobileDataState(subId, gen, enabled);
+        }
+        if (accepted) publishLive(subId, false);
     }
 
     @Override
@@ -326,7 +575,7 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
 
     @Override
     public void onGuestConnected() {
-        exec.execute(() -> publishAll(true));
+        reconcileAndPublish(true);
     }
 
     private boolean isAirplaneMode() {
@@ -334,186 +583,155 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
                 Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
     }
 
-    private boolean hasPerm(String p) {
-        return app.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED;
+    @SuppressLint("MissingPermission")
+    private boolean readMobileDataEnabled(TelephonyManager tm, int subId, boolean[] outKnown) {
+        if (tm != null) {
+            try {
+                boolean enabled = tm.isDataEnabled();
+                outKnown[0] = true;
+                return enabled;
+            } catch (RuntimeException ignored) { }
+        }
+        ContentResolver cr = app.getContentResolver();
+        if (cr != null) {
+            if (SubscriptionManager.isValidSubscriptionId(subId)) {
+                int v = Settings.Global.getInt(cr, "mobile_data" + subId, -1);
+                if (v != -1) {
+                    outKnown[0] = true;
+                    return v != 0;
+                }
+            }
+            int v = Settings.Global.getInt(cr, "mobile_data", -1);
+            if (v != -1) {
+                outKnown[0] = true;
+                return v != 0;
+            }
+        }
+        outKnown[0] = false;
+        return false;
     }
 
-    private void publishAll(boolean force) {
-        TelephonyManager tm = activeTelephonyManager();
-        boolean airplane = isAirplaneMode();
-
-        int simState = TelephonyManager.SIM_STATE_UNKNOWN;
-        String simOperator = "";
-        String simOperatorName = "";
-        String netOperator = "";
-        String netOperatorName = "";
-        String isoCountry = "";
-        String phoneNumber = "";
-        String iccid = "";
-        int liveNetType;
-        int liveOverride;
-        int liveBars;
-        int liveDbm;
-        int liveServiceState;
-        boolean liveRoaming;
-        String cachedAlpha;
-        String cachedNumeric;
-
-        synchronized (lock) {
-            liveNetType = networkType;
-            liveOverride = overrideNetworkType;
-            liveBars = bars;
-            liveDbm = dbm;
-            liveServiceState = serviceState;
-            liveRoaming = roaming;
-            cachedAlpha = operatorAlpha;
-            cachedNumeric = operatorNumeric;
+    @SuppressLint("MissingPermission")
+    private void publishLive(int subId, boolean force) {
+        if (!hasPhoneStatePermission()) {
+            syncStateAndPublish(true);
+            return;
         }
+        TelephonyManager tm = telephonyManagerForSub(subId);
+        CellStatusState.PollReadings poll = new CellStatusState.PollReadings();
+        poll.airplaneMode = isAirplaneMode();
+        poll.sdkInt = Build.VERSION.SDK_INT;
 
         if (tm != null) {
-            try { simState = tm.getSimState(); } catch (SecurityException ignored) { }
+            try { poll.simState = tm.getSimState(); } catch (SecurityException ignored) { }
             try {
                 String s = tm.getSimOperator();
-                if (s != null) simOperator = s;
+                if (s != null) poll.simOperator = s;
             } catch (SecurityException ignored) { }
             try {
                 String s = tm.getSimOperatorName();
-                if (s != null) simOperatorName = s;
+                if (s != null) poll.simOperatorName = s;
             } catch (SecurityException ignored) { }
             try {
                 String s = tm.getNetworkOperator();
-                if (s != null) netOperator = s;
+                if (s != null) poll.netOperator = s;
             } catch (SecurityException ignored) { }
             try {
                 String s = tm.getNetworkOperatorName();
-                if (s != null) netOperatorName = s;
+                if (s != null) poll.netOperatorName = s;
             } catch (SecurityException ignored) { }
             try {
                 String s = tm.getNetworkCountryIso();
                 if (s == null || s.isEmpty()) s = tm.getSimCountryIso();
-                if (s != null) isoCountry = s.toLowerCase(Locale.US);
+                if (s != null) poll.isoCountry = s.toLowerCase(Locale.US);
             } catch (SecurityException ignored) { }
-            if (liveNetType == TelephonyManager.NETWORK_TYPE_UNKNOWN && hasPerm(Manifest.permission.READ_PHONE_STATE)) {
-                try {
-                    liveNetType = tm.getDataNetworkType();
-                } catch (SecurityException ignored) { }
-            }
-            if (liveBars == 0 && Build.VERSION.SDK_INT >= 28) {
+            try {
+                poll.polledNetworkType = tm.getDataNetworkType();
+            } catch (SecurityException ignored) { }
+            if (Build.VERSION.SDK_INT >= 28) {
                 try {
                     SignalStrength ss = tm.getSignalStrength();
                     if (ss != null) {
-                        liveBars = Math.max(0, Math.min(4, ss.getLevel()));
-                    }
-                } catch (SecurityException ignored) { }
-            }
-            if (hasPerm(Manifest.permission.READ_PHONE_NUMBERS)
-                    || hasPerm(Manifest.permission.READ_PHONE_STATE)) {
-                try {
-                    SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
-                    if (sm != null && Build.VERSION.SDK_INT >= 33) {
-                        int subId = SubscriptionManager.getDefaultDataSubscriptionId();
-                        if (!SubscriptionManager.isValidSubscriptionId(subId)) {
-                            subId = SubscriptionManager.getDefaultVoiceSubscriptionId();
-                        }
-                        if (SubscriptionManager.isValidSubscriptionId(subId)) {
-                            String num = sm.getPhoneNumber(subId);
-                            if (num != null) phoneNumber = num;
-                        }
+                        poll.hasPolledBars = true;
+                        poll.polledBars = Math.max(0, Math.min(4, ss.getLevel()));
                     }
                 } catch (SecurityException ignored) { }
             }
         }
 
-        // Enrich from SubscriptionManager when READ_PHONE_STATE is granted.
-        if (hasPerm(Manifest.permission.READ_PHONE_STATE)) {
-            SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
-            if (sm != null) {
-                try {
-                    List<SubscriptionInfo> subs = sm.getActiveSubscriptionInfoList();
-                    if (subs != null && !subs.isEmpty()) {
-                        SubscriptionInfo chosen = subs.get(0);
-                        int defSub = SubscriptionManager.getDefaultDataSubscriptionId();
-                        for (SubscriptionInfo si : subs) {
-                            if (si.getSubscriptionId() == defSub) {
-                                chosen = si;
-                                break;
-                            }
+        boolean[] dataKnown = new boolean[1];
+        poll.polledMobileDataEnabled = readMobileDataEnabled(tm, subId, dataKnown);
+        poll.hasPolledMobileData = dataKnown[0];
+
+        // Enrich carrier name / country / MCC+MNC from SubscriptionManager (never phone number or ICCID).
+        SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
+        if (sm != null) {
+            try {
+                List<SubscriptionInfo> subs = sm.getActiveSubscriptionInfoList();
+                if (subs != null && !subs.isEmpty()) {
+                    SubscriptionInfo chosen = subs.get(0);
+                    for (SubscriptionInfo si : subs) {
+                        if (si.getSubscriptionId() == subId) {
+                            chosen = si;
+                            break;
                         }
-                        if (chosen.getCarrierName() != null && chosen.getCarrierName().length() > 0) {
-                            simOperatorName = chosen.getCarrierName().toString();
-                        }
-                        if (isoCountry.isEmpty() && chosen.getCountryIso() != null) {
-                            isoCountry = chosen.getCountryIso().toLowerCase(Locale.US);
-                        }
-                        if (Build.VERSION.SDK_INT >= 29) {
-                            String m = chosen.getMccString();
-                            String n = chosen.getMncString();
-                            if (m != null && n != null && simOperator.isEmpty()) {
-                                simOperator = m + n;
-                            }
-                        }
-                        if (chosen.getIccId() != null) iccid = chosen.getIccId();
                     }
-                } catch (SecurityException ignored) { }
-            }
+                    if (chosen.getCarrierName() != null && chosen.getCarrierName().length() > 0) {
+                        poll.simOperatorName = chosen.getCarrierName().toString();
+                    }
+                    if (poll.isoCountry.isEmpty() && chosen.getCountryIso() != null) {
+                        poll.isoCountry = chosen.getCountryIso().toLowerCase(Locale.US);
+                    }
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        String m = chosen.getMccString();
+                        String n = chosen.getMncString();
+                        if (m != null && n != null && poll.simOperator.isEmpty()) {
+                            poll.simOperator = m + n;
+                        }
+                    }
+                }
+            } catch (SecurityException ignored) { }
         }
 
-        boolean simPresent = simState != TelephonyManager.SIM_STATE_ABSENT
-                && simState != TelephonyManager.SIM_STATE_UNKNOWN;
-        boolean simReady = simState == TelephonyManager.SIM_STATE_READY;
-
-        String numeric = !cachedNumeric.isEmpty() ? cachedNumeric
-                : (!netOperator.isEmpty() ? netOperator : simOperator);
-        String mcc = numeric.length() >= 3 ? numeric.substring(0, 3) : "";
-        String mnc = numeric.length() > 3 ? numeric.substring(3) : "";
-
-        String carrierName = !cachedAlpha.isEmpty() ? cachedAlpha
-                : (!netOperatorName.isEmpty() ? netOperatorName : simOperatorName);
-        if (carrierName.isEmpty() && simReady) carrierName = "Carrier";
-
-        // Infer IN_SERVICE when TelephonyCallback ServiceState wasn't granted yet but SIM + network exist.
-        boolean inService = !airplane && simReady && (
-                liveServiceState == ServiceState.STATE_IN_SERVICE
-                        || (!carrierName.isEmpty() && (liveBars > 0 || liveNetType != TelephonyManager.NETWORK_TYPE_UNKNOWN)));
-        boolean emergencyOnly = !airplane && liveServiceState == ServiceState.STATE_EMERGENCY_ONLY;
-
-        String ratName = mapNetworkType(liveNetType, liveOverride);
-        boolean dataAttached = inService && !"NONE".equals(ratName);
-        if (inService && liveBars == 0) {
-            // Avoid showing 0 bars while genuinely registered and awaiting the first SignalStrength callback.
-            liveBars = 2;
+        CellStatusState.Snapshot snap;
+        synchronized (lock) {
+            if (!started) return;
+            if (!state.isPermissionGranted() || subId != state.activeSubId()) return;
+            snap = state.buildSnapshot(poll);
         }
+        publishSnapshot(snap, force);
+    }
 
+    private void publishSnapshot(CellStatusState.Snapshot snap, boolean force) {
         try {
             JSONObject simJson = new JSONObject();
-            simJson.put("present", simPresent);
-            simJson.put("ready", simReady);
+            simJson.put("present", snap.present);
+            simJson.put("ready", snap.ready);
             simJson.put("slot", 1);
-            simJson.put("dataReady", dataAttached);
-            simJson.put("carrierName", carrierName);
-            simJson.put("operatorName", carrierName);
-            simJson.put("mcc", mcc);
-            simJson.put("mnc", mnc);
-            simJson.put("isoCountry", isoCountry.isEmpty() ? "us" : isoCountry);
-            simJson.put("phoneNumber", phoneNumber);
-            simJson.put("iccid", iccid);
+            simJson.put("dataReady", snap.dataReady);
+            simJson.put("carrierName", snap.carrierName);
+            simJson.put("operatorName", snap.operatorName);
+            simJson.put("mcc", snap.mcc);
+            simJson.put("mnc", snap.mnc);
+            simJson.put("isoCountry", snap.isoCountry);
 
             JSONObject sigJson = new JSONObject();
-            sigJson.put("bars", inService ? liveBars : 0);
-            sigJson.put("maxBars", 4);
-            sigJson.put("dbm", liveDbm);
-            sigJson.put("inService", inService);
-            sigJson.put("emergencyOnly", emergencyOnly);
-            sigJson.put("roaming", liveRoaming);
-            sigJson.put("airplaneMode", airplane);
+            sigJson.put("bars", snap.bars);
+            sigJson.put("maxBars", snap.maxBars);
+            sigJson.put("dbm", snap.dbm);
+            sigJson.put("inService", snap.inService);
+            sigJson.put("emergencyOnly", snap.emergencyOnly);
+            sigJson.put("roaming", snap.roaming);
+            sigJson.put("airplaneMode", snap.airplaneMode);
 
             JSONObject dataJson = new JSONObject();
-            dataJson.put("attached", dataAttached);
-            dataJson.put("cellularDataPossible", simReady && !airplane);
-            dataJson.put("networkType", inService ? ratName : "NONE");
-            dataJson.put("androidNetworkType", liveNetType);
-            dataJson.put("overrideNetworkType", liveOverride);
-            dataJson.put("roaming", liveRoaming);
+            dataJson.put("attached", snap.dataAttached);
+            dataJson.put("cellularDataPossible", snap.cellularDataPossible);
+            dataJson.put("mobileDataEnabled", snap.mobileDataEnabled);
+            dataJson.put("networkType", snap.networkType);
+            dataJson.put("androidNetworkType", snap.androidNetworkType);
+            dataJson.put("overrideNetworkType", snap.overrideNetworkType);
+            dataJson.put("roaming", snap.roaming);
 
             sendIfChanged(TelephonyLink.MSG_SIM_STATE, simJson, force, 0);
             sendIfChanged(TelephonyLink.MSG_SIGNAL_STATE, sigJson, force, 1);
@@ -532,48 +750,6 @@ final class CellStatusMonitor implements TelephonyLink.FrameHandler {
             if (slot == 0) lastSimJson = s;
             else if (slot == 1) lastSignalJson = s;
             else lastDataJson = s;
-        }
-    }
-
-    @SuppressWarnings("deprecation")
-    private static String mapNetworkType(int netType, int overrideType) {
-        if (Build.VERSION.SDK_INT >= 30) {
-            if (overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED) {
-                return "5G+";
-            }
-            if (overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA) {
-                return "5G";
-            }
-            if (overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_ADVANCED_PRO
-                    || overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_CA) {
-                return "LTE";
-            }
-        }
-        switch (netType) {
-            case TelephonyManager.NETWORK_TYPE_NR:
-                return "5G";
-            case TelephonyManager.NETWORK_TYPE_LTE:
-            case TelephonyManager.NETWORK_TYPE_IWLAN:
-                return "LTE";
-            case TelephonyManager.NETWORK_TYPE_HSPAP:
-                return "4G";
-            case TelephonyManager.NETWORK_TYPE_UMTS:
-            case TelephonyManager.NETWORK_TYPE_HSDPA:
-            case TelephonyManager.NETWORK_TYPE_HSUPA:
-            case TelephonyManager.NETWORK_TYPE_HSPA:
-            case TelephonyManager.NETWORK_TYPE_EVDO_0:
-            case TelephonyManager.NETWORK_TYPE_EVDO_A:
-            case TelephonyManager.NETWORK_TYPE_EVDO_B:
-            case TelephonyManager.NETWORK_TYPE_EHRPD:
-                return "3G";
-            case TelephonyManager.NETWORK_TYPE_EDGE:
-                return "E";
-            case TelephonyManager.NETWORK_TYPE_GPRS:
-            case TelephonyManager.NETWORK_TYPE_CDMA:
-            case TelephonyManager.NETWORK_TYPE_1xRTT:
-                return "GPRS";
-            default:
-                return "NONE";
         }
     }
 }

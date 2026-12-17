@@ -154,6 +154,24 @@ final class CellStatusState {
     private boolean hasMobileDataCallback;
     private boolean mobileDataCallbackEnabled;
 
+    /** Visible Android subscriptions, in slot order. The data line drives CoreTelephony;
+     * the other is display only. Never invent a subscription from a stale default ID. */
+    static int[] selectLines(int[] active, int data, int voice) {
+        int first = INVALID_SUB_ID;
+        for (int id : active) {
+            if (id < 0 || id == Integer.MAX_VALUE) continue;
+            if (id == data) {
+                first = id;
+                break;
+            }
+            if (first < 0 || id == voice) first = id;
+        }
+        for (int id : active) {
+            if (id >= 0 && id != Integer.MAX_VALUE && id != first) return new int[]{first, id};
+        }
+        return new int[]{first, INVALID_SUB_ID};
+    }
+
     boolean isPermissionGranted() {
         return permissionGranted;
     }

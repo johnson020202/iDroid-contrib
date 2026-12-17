@@ -220,7 +220,48 @@ public final class CellStatusStateTest {
                 "UNKNOWN should map to NONE");
     }
 
+    private static void checkLines(int[] active, int data, int voice, int first, int second) {
+        int[] pair = CellStatusState.selectLines(active, data, voice);
+        check(pair[0] == first && pair[1] == second, "wrong pair " + java.util.Arrays.toString(pair));
+    }
+
+    private static void testTwoLines() {
+        checkLines(new int[]{}, 7, 8, -1, -1);
+        checkLines(new int[]{8}, 7, 8, 8, -1);
+        checkLines(new int[]{-1, 8, 8, Integer.MAX_VALUE}, 7, -1, 8, -1);
+        checkLines(new int[]{7, 8}, 8, 7, 8, 7);
+        checkLines(new int[]{7, 8}, 7, 8, 7, 8);
+        checkLines(new int[]{7, 8}, -1, 8, 8, 7);
+        checkLines(new int[]{7, 8, 9}, -1, -1, 7, 8);
+        CellStatusState a = new CellStatusState(), b = new CellStatusState();
+        a.setPermissionGranted(true);
+        b.setPermissionGranted(true);
+        long ga = a.switchSubscription(7), gb = b.switchSubscription(8);
+        check(a.onSignalStrength(7, ga, 4, -79) && b.onSignalStrength(8, gb, 1, -110), "callbacks");
+        check(a.buildSnapshot(readyPoll()).bars == 4 && b.buildSnapshot(readyPoll()).bars == 1,
+                "second line overwrote first");
+        b.onServiceState(8, gb, CellStatusState.SERVICE_OUT_OF_SERVICE, false, "", "", "");
+        check(b.buildSnapshot(readyPoll()).bars == 0 && a.buildSnapshot(readyPoll()).bars == 4,
+                "service loss must be per line");
+        a.onServiceState(7, ga, CellStatusState.SERVICE_OUT_OF_SERVICE, false, "", "", "");
+        b.onServiceState(8, gb, CellStatusState.SERVICE_IN_SERVICE, false, "B", "B", "");
+        check(a.buildSnapshot(readyPoll()).present && a.buildSnapshot(readyPoll()).bars == 0
+                && b.buildSnapshot(readyPoll()).bars == 1, "only second line in service");
+        CellStatusState.PollReadings gone = new CellStatusState.PollReadings();
+        check(!a.buildSnapshot(gone).present && b.buildSnapshot(readyPoll()).inService,
+                "missing default must not hide the other subscription");
+        long nextA = a.switchSubscription(8), nextB = b.switchSubscription(7);
+        check(!a.onSignalStrength(7, ga, 4, -79) && !b.onSignalStrength(8, gb, 1, -110),
+                "default swap accepted a stale signal");
+        check(a.onSignalStrength(8, nextA, 1, -110) && b.onSignalStrength(7, nextB, 0, -119)
+                && a.buildSnapshot(readyPoll()).bars == 1 && b.buildSnapshot(readyPoll()).bars == 0,
+                "swapped lines must preserve a measured zero");
+        b.reset();
+        check(!b.onSignalStrength(7, nextB, 3, -90) && !b.buildSnapshot(readyPoll()).present, "removed SIM");
+    }
+
     public static void main(String[] args) {
+        testTwoLines();
         testPermissionGatingAndRevocation();
         testMobileDataToggleIndependentOfRegistration();
         testSubscriptionSwitchResetsAndRejectsStaleCallbacks();

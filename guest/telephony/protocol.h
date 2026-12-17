@@ -46,6 +46,9 @@ enum idtl_msg_type {
   IDTL_MSG_SIM_STATE = 0x0101,
   // SIGNAL_STATE: {"bars":-1..4,"maxBars":4,"dbm":-95,"inService":bool,"emergencyOnly":bool,
   //   "roaming":bool,"airplaneMode":bool}  (bars = -1 when unknown, 0..4 when measured)
+  // Optional "second": {"carrierName":"...","bars":-1..4,"inService":bool,"emergencyOnly":bool}.
+  // Omission clears the secondary indicator. When only "second" is present it is displayed
+  // alone, without taking over the data connection. No Android subscription IDs cross the link.
   IDTL_MSG_SIGNAL_STATE = 0x0102,
   // DATA_STATUS: {"attached":bool,"cellularDataPossible":bool,"mobileDataEnabled":bool,
   //   "networkType":"5G+"|"5G"|"LTE"|"4G"|"3G"|"E"|"GPRS"|"NONE",

@@ -87,6 +87,8 @@ static NSString *const kSyntheticImei = @"350000000000001";
 
 static dispatch_queue_t gStateQueue;
 static CellState gState;
+// SystemStatus displays both lines. CoreTelephony data queries keep using the default.
+static CellState gSecond;
 static NSUUID *gSimUUID;
 static NSMutableSet<IDroidXPCConnection *> *gClients;
 static IDroidXPCListener *gCTListener;
@@ -528,6 +530,33 @@ static void probe_system_status_service_states(void *stHandle) {
 
 static void push_system_status_locked(BOOL forceReplace);
 
+// An Android default can disappear before its subscription-change callback.
+// Keep the surviving line visible without assigning it the default's data connection.
+static const CellState *first_indicator(void) {
+  return !gState.sim.present && gSecond.sim.present ? &gSecond : &gState;
+}
+
+static const CellState *second_indicator(void) {
+  return gState.sim.present && gSecond.sim.present ? &gSecond : NULL;
+}
+
+static BOOL lost_service(id data, NSString *key, const CellState *line) {
+  if (!line || !line->sim.present || !line->in_service || line->emergency_only || line->airplane_mode) return NO;
+  SEL getter = NSSelectorFromString(key);
+  if (![data respondsToSelector:getter]) return NO;
+  id sim = ((id (*)(id, SEL))objc_msgSend)(data, getter);
+  if (!sim) return YES;
+  SEL service = NSSelectorFromString(@"serviceState");
+  SEL bars = NSSelectorFromString(@"signalStrengthBars");
+  SEL bootstrap = NSSelectorFromString(@"isBootstrap");
+  if (![sim respondsToSelector:bootstrap]) bootstrap = NSSelectorFromString(@"bootstrap");
+  return ([sim respondsToSelector:service] &&
+          ((NSUInteger (*)(id, SEL))objc_msgSend)(sim, service) != gStSvcRegistered) ||
+         (line->bars > 0 && [sim respondsToSelector:bars] &&
+          ((NSUInteger (*)(id, SEL))objc_msgSend)(sim, bars) == 0) ||
+         ([sim respondsToSelector:bootstrap] && ((BOOL (*)(id, SEL))objc_msgSend)(sim, bootstrap));
+}
+
 static void init_system_status_publisher(void) {
   void *stHandle = dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_LAZY);
   probe_system_status_service_states(stHandle);
@@ -548,41 +577,13 @@ static void init_system_status_publisher(void) {
     void (^obsBlock)(id) = ^(id domainData) {
       if (!domainData) return;
       dispatch_async(gStateQueue, ^{
-        static int logCount = 0;
-        if (logCount < 8) {
-          logCount++;
-          NSLog(@"idroid-telephonyd: observed STTelephonyStatusDomainData (#%d): %@",
-                logCount, domainData);
-        }
-        if (!gState.has_snapshot || !gState.in_service || gState.emergency_only || gState.airplane_mode) return;
-        SEL simOneSel = NSSelectorFromString(@"SIMOneInfo");
-        id simOne = [domainData respondsToSelector:simOneSel]
-                        ? ((id (*)(id, SEL))objc_msgSend)(domainData, simOneSel)
-                        : nil;
-        SEL stSel = NSSelectorFromString(@"serviceState");
-        SEL barsSel = NSSelectorFromString(@"signalStrengthBars");
-        SEL bootSel = NSSelectorFromString(@"isBootstrap");
-        SEL bootSel2 = NSSelectorFromString(@"bootstrap");
-        NSUInteger curSvc = (simOne && [simOne respondsToSelector:stSel])
-                                ? ((NSUInteger (*)(id, SEL))objc_msgSend)(simOne, stSel)
-                                : 0;
-        NSUInteger curBars = (simOne && [simOne respondsToSelector:barsSel])
-                                 ? ((NSUInteger (*)(id, SEL))objc_msgSend)(simOne, barsSel)
-                                 : 0;
-        BOOL curBootstrap = NO;
-        if (simOne && [simOne respondsToSelector:bootSel]) {
-          curBootstrap = ((BOOL (*)(id, SEL))objc_msgSend)(simOne, bootSel);
-        } else if (simOne && [simOne respondsToSelector:bootSel2]) {
-          curBootstrap = ((BOOL (*)(id, SEL))objc_msgSend)(simOne, bootSel2);
-        }
-        BOOL barsDegraded = (gState.bars > 0 && curBars == 0);
-        if (curSvc != gStSvcRegistered || barsDegraded || curBootstrap) {
+        if (!gState.has_snapshot || gState.airplane_mode) return;
+        if (lost_service(domainData, @"SIMOneInfo", first_indicator()) ||
+            lost_service(domainData, @"SIMTwoInfo", second_indicator())) {
           static uint64_t lastReassertNs = 0;
           uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
           if (now - lastReassertNs > 500000000ULL) {
             lastReassertNs = now;
-            NSLog(@"idroid-telephonyd: force-reasserting live telephony status over degraded domain (svc=%lu bars=%lu bootstrap=%d)",
-                  (unsigned long)curSvc, (unsigned long)curBars, curBootstrap ? 1 : 0);
             push_system_status_locked(YES);
           }
         }
@@ -592,30 +593,22 @@ static void init_system_status_publisher(void) {
   }
 }
 
-static id build_telephony_domain_data_locked(void) {
-  Class dataCls = NSClassFromString(@"STMutableTelephonyStatusDomainData");
+static id build_sim_info_locked(const CellState *line, BOOL preferred) {
   Class simCls = NSClassFromString(@"STMutableTelephonyStatusDomainSIMInfo");
-  if (!dataCls || !simCls) return nil;
-
-  BOOL simPresent = gState.sim.present ? YES : NO;
-  BOOL airplane = gState.airplane_mode ? YES : NO;
-  BOOL emergency = (!airplane && gState.emergency_only) ? YES : NO;
-  BOOL inService = (!airplane && !emergency && gState.in_service) ? YES : NO;
-  NSUInteger bars = (NSUInteger)((inService && gState.bars >= 0) ? gState.bars : 0);
-  NSUInteger maxBars = (NSUInteger)(gState.max_bars > 0 ? gState.max_bars : 4);
-  NSUInteger dataNet = (inService && gState.mobile_data_enabled && gState.data_attached)
-                           ? map_st_data_network_type(gState.network_type)
+  if (!simCls) return nil;
+  BOOL simPresent = line->sim.present ? YES : NO;
+  BOOL airplane = line->airplane_mode ? YES : NO;
+  BOOL emergency = (!airplane && line->emergency_only) ? YES : NO;
+  BOOL inService = (simPresent && !airplane && !emergency && line->in_service) ? YES : NO;
+  NSUInteger bars = (NSUInteger)((inService && line->bars >= 0) ? line->bars : 0);
+  NSUInteger maxBars = (NSUInteger)(line->max_bars > 0 ? line->max_bars : 4);
+  NSUInteger dataNet = (preferred && inService && line->mobile_data_enabled && line->data_attached)
+                           ? map_st_data_network_type(line->network_type)
                            : 0;
-  NSString *carrier = cstr_to_ns(gState.sim.carrier_name, @"");
-  NSString *shortLbl = carrier.length > 0 ? [carrier substringToIndex:1] : @"P";
+  NSString *carrier = cstr_to_ns(line->sim.carrier_name, @"");
+  NSString *shortLbl = carrier.length > 0 ?
+      [carrier substringWithRange:[carrier rangeOfComposedCharacterSequenceAtIndex:0]] : (preferred ? @"1" : @"2");
   NSUInteger svcState = emergency ? gStSvcEmergency : (inService ? gStSvcRegistered : gStSvcNoService);
-
-  id mutableData = [dataCls new];
-  safe_set_bool(mutableData, @"setCellularRadioCapabilityEnabled:", YES);
-  safe_set_bool(mutableData, @"setDualSIMEnabled:", NO);
-  safe_set_bool(mutableData, @"setRadioModuleDead:", NO);
-  safe_set_bool(mutableData, @"setUsingStewieForSOS:", NO);
-  safe_set_bool(mutableData, @"setInactiveSOSEnabled:", NO);
 
   id simInfo = [simCls new];
   safe_set_bool(simInfo, @"setSIMPresent:", simPresent);
@@ -631,22 +624,33 @@ static id build_telephony_domain_data_locked(void) {
   safe_set_uint(simInfo, @"setMaxSignalStrengthBars:", maxBars);
   safe_set_uint(simInfo, @"setDataNetworkType:", dataNet);
   safe_set_bool(simInfo, @"setRegisteredWithoutCellular:", NO);
-  safe_set_bool(simInfo, @"setPreferredForDataConnections:", YES);
+  safe_set_bool(simInfo, @"setPreferredForDataConnections:", preferred);
   safe_set_bool(simInfo, @"setProvidingDataConnection:", dataNet != 0);
-  safe_set_obj(mutableData, @"setSIMOneInfo:", simInfo);
+  return simInfo;
+}
 
-  static BOOL loggedSimOnce = NO;
-  if (!loggedSimOnce && inService && bars > 0) {
-    loggedSimOnce = YES;
-    NSLog(@"idroid-telephonyd: published STTelephonyStatusDomainSIMInfo: %@", simInfo);
-  }
-  return mutableData;
+static void set_lines(id mutableData, id first, id second) {
+  BOOL dual = second != nil && [mutableData respondsToSelector:NSSelectorFromString(@"setSIMTwoInfo:")];
+  safe_set_bool(mutableData, @"setCellularRadioCapabilityEnabled:", YES);
+  safe_set_bool(mutableData, @"setDualSIMEnabled:", dual);
+  safe_set_bool(mutableData, @"setRadioModuleDead:", NO);
+  safe_set_bool(mutableData, @"setUsingStewieForSOS:", NO);
+  safe_set_bool(mutableData, @"setInactiveSOSEnabled:", NO);
+  safe_set_obj(mutableData, @"setSIMOneInfo:", first);
+  safe_set_obj(mutableData, @"setSIMTwoInfo:", dual ? second : nil);
 }
 
 static void push_system_status_locked(BOOL forceReplace) {
   if (!gStatusDomainPublisher) return;
-  id freshData = build_telephony_domain_data_locked();
+  const CellState *one = first_indicator();
+  const CellState *two = second_indicator();
+  id first = build_sim_info_locked(one, one == &gState);
+  if (!first) return;
+  id second = two ? build_sim_info_locked(two, NO) : nil;
+  Class dataCls = NSClassFromString(@"STMutableTelephonyStatusDomainData");
+  id freshData = [dataCls new];
   if (!freshData) return;
+  set_lines(freshData, first, second);
 
   SEL setDataSel = NSSelectorFromString(@"setData:");
   SEL updateSel = NSSelectorFromString(@"updateDataWithBlock:");
@@ -665,11 +669,7 @@ static void push_system_status_locked(BOOL forceReplace) {
   if ([gStatusDomainPublisher respondsToSelector:updateSel]) {
     void (^block)(id) = ^(id mutableData) {
       if (!mutableData) return;
-      id simOne = [freshData valueForKey:@"SIMOneInfo"];
-      safe_set_bool(mutableData, @"setCellularRadioCapabilityEnabled:", YES);
-      safe_set_bool(mutableData, @"setDualSIMEnabled:", NO);
-      safe_set_bool(mutableData, @"setRadioModuleDead:", NO);
-      safe_set_obj(mutableData, @"setSIMOneInfo:", simOne);
+      set_lines(mutableData, first, second);
     };
     ((void (*)(id, SEL, id))objc_msgSend)(gStatusDomainPublisher, updateSel, block);
   }
@@ -1449,15 +1449,27 @@ void idroid_ct_xpc_handle_frame(uint16_t type, uint16_t flags, const uint8_t *pa
       copy_json_str(json, @"mnc", gState.sim.mnc, sizeof(gState.sim.mnc));
       copy_json_str(json, @"isoCountry", gState.sim.iso_country, sizeof(gState.sim.iso_country));
       simChg = YES;
-      NSLog(@"idroid-telephonyd: SIM present=%d ready=%d carrier='%s' mcc=%s mnc=%s",
-            gState.sim.present, gState.sim.ready, gState.sim.carrier_name,
-            gState.sim.mcc, gState.sim.mnc);
     } else if (type == IDTL_MSG_SIGNAL_STATE) {
       id barsVal = json[@"bars"];
       gState.bars = [barsVal isKindOfClass:[NSNumber class]] ? [barsVal intValue] : -1;
       gState.max_bars = [json[@"maxBars"] intValue] ?: 4;
       gState.dbm = [json[@"dbm"] intValue];
       gState.airplane_mode = [json[@"airplaneMode"] boolValue];
+      // Replace rather than merge: single SIM, revocation and older hosts clear line two.
+      gSecond = (CellState){0};
+      NSDictionary *other = json[@"second"];
+      if ([other isKindOfClass:[NSDictionary class]]) {
+        gSecond.sim.present = true;
+        gSecond.sim.slot = 2;
+        gSecond.max_bars = 4;
+        NSNumber *bars = other[@"bars"];
+        int level = [bars isKindOfClass:[NSNumber class]] ? bars.intValue : -1;
+        gSecond.bars = (level >= 0 && level <= 4) ? level : -1;
+        gSecond.airplane_mode = gState.airplane_mode;
+        gSecond.emergency_only = !gSecond.airplane_mode && [other[@"emergencyOnly"] boolValue];
+        gSecond.in_service = !gSecond.airplane_mode && !gSecond.emergency_only && [other[@"inService"] boolValue];
+        copy_json_str(other, @"carrierName", gSecond.sim.carrier_name, sizeof(gSecond.sim.carrier_name));
+      }
       bool rawEmergency = [json[@"emergencyOnly"] boolValue];
       bool rawInService = [json[@"inService"] boolValue];
       if (gState.airplane_mode) {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
@@ -8,6 +9,58 @@
 extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
     CMSampleBufferRef sample, CVPixelBufferRef image, CMVideoFormatDescriptionRef *format,
     CMSampleBufferRef *copy);
+
+// A slow transfer here queues old frames even when Camera2 supplies the latest one.
+// Convert the two NV12 planes into the existing preview pool. Leave other matrices
+// and layouts to VideoToolbox, and never write into buffers shared with capture.
+static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
+  const size_t width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source);
+  if (!width || !height || ((width | height) & 1) || CVPixelBufferGetPlaneCount(source) != 2 ||
+      CVPixelBufferGetWidthOfPlane(source, 0) != width ||
+      CVPixelBufferGetHeightOfPlane(source, 0) != height ||
+      CVPixelBufferGetWidthOfPlane(source, 1) != width / 2 ||
+      CVPixelBufferGetHeightOfPlane(source, 1) != height / 2)
+    return false;
+
+  CFTypeRef matrix = CVBufferCopyAttachment(source, kCVImageBufferYCbCrMatrixKey, NULL);
+  const vImage_YpCbCrToARGBMatrix *coefficients = NULL;
+  if (matrix) {
+    if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4))
+      coefficients = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4;
+    else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2))
+      coefficients = kvImage_YpCbCrToARGBMatrix_ITU_R_709_2;
+    CFRelease(matrix);
+  }
+  if (!coefficients) return false;
+  bool full = CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  // Use the full 8-bit clamping interval, including video headroom and footroom.
+  const vImage_YpCbCrPixelRange range = full
+      ? (vImage_YpCbCrPixelRange){0, 128, 255, 255, 255, 0, 255, 0}
+      : (vImage_YpCbCrPixelRange){16, 128, 235, 240, 255, 0, 255, 0};
+  vImage_YpCbCrToARGB info;
+  if (vImageConvert_YpCbCrToARGB_GenerateConversion(coefficients, &range, &info,
+                                                    kvImage420Yp8_CbCr8, kvImageARGB8888, kvImageNoFlags))
+    return false;
+
+  if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly)) return false;
+  bool ok = false;
+  if (!CVPixelBufferLockBaseAddress(image, 0)) {
+    vImage_Buffer y = {CVPixelBufferGetBaseAddressOfPlane(source, 0), height, width,
+                       CVPixelBufferGetBytesPerRowOfPlane(source, 0)};
+    vImage_Buffer uv = {CVPixelBufferGetBaseAddressOfPlane(source, 1), height / 2, width / 2,
+                        CVPixelBufferGetBytesPerRowOfPlane(source, 1)};
+    vImage_Buffer dst = {CVPixelBufferGetBaseAddress(image), height, width,
+                         CVPixelBufferGetBytesPerRow(image)};
+    const uint8_t bgra[] = {3, 2, 1, 0};
+    if (y.data && uv.data && dst.data && y.rowBytes >= width && uv.rowBytes >= width &&
+        dst.rowBytes >= width * 4)
+      ok = vImageConvert_420Yp8_CbCr8ToARGB8888(&y, &uv, &dst, &info, bgra, 255,
+                                                 kvImageDoNotTile) == kvImageNoError;
+    CVPixelBufferUnlockBaseAddress(image, 0);
+  }
+  CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+  return ok;
+}
 
 @interface IDroidPreviewConverter : NSObject {
   VTPixelTransferSessionRef _transfer;
@@ -38,7 +91,7 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
   CVPixelBufferRef image = NULL;
   if (CVPixelBufferPoolCreatePixelBuffer(NULL, _pool, &image)) return NULL;
   CMSampleBufferRef copy = NULL;
-  if (!VTPixelTransferSessionTransferImage(_transfer, source, image))
+  if (convertPreview(source, image) || !VTPixelTransferSessionTransferImage(_transfer, source, image))
     BWCMSampleBufferCreateCopyWithNewPixelBuffer(sample, image, &_format, &copy);
   CVPixelBufferRelease(image);
   return copy;

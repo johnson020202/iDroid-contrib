@@ -236,7 +236,18 @@ final class PanelLink {
     }
 
     private void sendRinger() {  // the telephony page's Ringer key, down at ring
-        send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
+        send(ringerPacket(ringer));
+    }
+
+    private static ByteBuffer ringerPacket(boolean ring) {
+        return packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ring ? 1 : 0).putInt(0);
+    }
+
+    /** A ring/silent change while the panel is closed. Don't keep a display reader alive. */
+    static void sendRinger(File path, boolean ring) throws IOException {
+        try (HostSocket out = HostSocket.connect(path)) {
+            out.getOutputStream().write(ringerPacket(ring).array());
+        }
     }
 
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */

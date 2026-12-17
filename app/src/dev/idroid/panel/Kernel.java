@@ -37,6 +37,7 @@ final class Kernel {
     private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
+    private static volatile AudioLink phoneSpeaker;  // also read by the haptics thread
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -65,6 +66,47 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (shuttingDown) return State.FAILED;
         return boot(c, false);
+    }
+
+    /** Start the phone speaker under the same lock as boot and shutdown. Returning to
+     * the panel, even through a new Activity, must not displace the existing reader. */
+    static synchronized State bootPanel(Context c, Device device) {
+        if (Device.current(c) != device) return State.FAILED;
+        State state = boot(c);
+        if (device == Device.PHONE && state == State.RUNNING) {
+            // A mixer preference change requires a new AudioTrack, not a guest reboot.
+            if (phoneSpeaker != null && phoneSpeaker.effectsChanged()) closeSpeaker();
+            if (phoneSpeaker == null) {
+                phoneSpeaker = new AudioLink(BackgroundService::playbackChanged);
+                phoneSpeaker.start(c, AudioLink.socketPath(c));
+            }
+        }
+        return state;
+    }
+
+    static void backgroundRinger(Context c) {
+        AudioLink owner = phoneSpeaker;
+        if (owner == null) return;
+        new Thread(() -> {
+            synchronized (Kernel.class) {
+                if (owner != phoneSpeaker) return;
+                android.media.AudioManager audio = c.getSystemService(android.media.AudioManager.class);
+                try {
+                    PanelLink.sendRinger(PanelLink.socketPath(c),
+                            audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+                } catch (IOException ignored) { }  // the next panel handshake also sends it
+            }
+        }, "phone-ringer").start();
+    }
+
+    static boolean phonePlaying() {
+        AudioLink speaker = phoneSpeaker;
+        return speaker != null && speaker.playing();
+    }
+
+    static int phoneLatencyMs() {
+        AudioLink speaker = phoneSpeaker;
+        return speaker == null ? 0 : speaker.outputLatencyMs();
     }
 
     static synchronized State safeBoot(Context c) throws IOException {
@@ -270,7 +312,7 @@ final class Kernel {
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
-            closeVideo();
+            closeBootLinks();
             return launchFailed(c, boot, "cannot start ikernel", e);
         }
     }
@@ -287,7 +329,15 @@ final class Kernel {
         return requested;
     }
 
-    private static void closeVideo() {
+    private static void closeSpeaker() {
+        if (phoneSpeaker != null) {
+            phoneSpeaker.stop();
+            phoneSpeaker = null;
+        }
+    }
+
+    private static void closeBootLinks() {
+        closeSpeaker();
         if (video != null) {
             video.close();
             video = null;
@@ -614,7 +664,7 @@ final class Kernel {
             }
             synchronized (Kernel.class) {
                 if (process != p) return;  // an old watcher must not stop a newer boot's listener
-                closeVideo();  // includes an unexpected exit, with no reboot marker
+                closeBootLinks();  // includes an unexpected exit, with no reboot marker
             }
             boolean restart;
             boolean unexpectedExit = false;
@@ -729,6 +779,7 @@ final class Kernel {
                         if (boot != generation || process != null) return;
                         ++generation;
                     }
+                    closeSpeaker();
                     WifiLink.stop();
                     return;
                 }
@@ -967,7 +1018,7 @@ final class Kernel {
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
     private static void killAll() {
-        closeVideo();  // new boot, device switch or shutdown
+        closeBootLinks();  // new boot, device switch or shutdown
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;

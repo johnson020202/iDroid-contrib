@@ -50,6 +50,27 @@ final class AudioLink {
     private Thread thread;
     private android.content.Context app;
     private volatile int latencyMs;
+    private volatile boolean playbackActive;
+    private volatile boolean effectsEnabled;
+    private final Runnable onPlaybackChange;
+
+    AudioLink() {
+        this(null);
+    }
+
+    AudioLink(Runnable onPlaybackChange) {
+        this.onPlaybackChange = onPlaybackChange;
+    }
+
+    boolean playing() {
+        return running && playbackActive;
+    }
+
+    private void setPlaying(boolean active) {
+        if (playbackActive == active) return;
+        playbackActive = active;
+        if (onPlaybackChange != null) onPlaybackChange.run();
+    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -66,6 +87,10 @@ final class AudioLink {
                 .getBoolean(MainActivity.AUDIO_EFFECTS, false);
     }
 
+    boolean effectsChanged() {
+        return effectsEnabled != systemAudioEffects();
+    }
+
     /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
     static File socketPath(android.content.Context c) {
         return new File(Kernel.home(c), "audio.sock");
@@ -74,6 +99,7 @@ final class AudioLink {
     synchronized void start(android.content.Context app, File path) {
         if (!running || started || path == null) return;
         this.app = app == null ? null : app.getApplicationContext();
+        effectsEnabled = systemAudioEffects();
         this.path = path;
         started = true;
         thread = new Thread(this::run, "audio-link");
@@ -141,7 +167,8 @@ final class AudioLink {
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                         .setBufferSizeInBytes(bufBytes)
                         .setTransferMode(AudioTrack.MODE_STREAM);
-                if (!systemAudioEffects()) {
+                effectsEnabled = systemAudioEffects();
+                if (!effectsEnabled) {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
                 }
                 track = builder.build();
@@ -226,6 +253,7 @@ final class AudioLink {
                                 continue;
                             }
                             track.stop();
+                            setPlaying(false);
                             if (rateAdjustable && playing != rate) {
                                 track.setPlaybackRate(rate);
                                 playing = rate;
@@ -260,6 +288,7 @@ final class AudioLink {
                         written += cw / frame;
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
                         track.play();
+                        setPlaying(true);
                         trackActive = true;
                         int w = writeFully(track, buf, usable);
                         written += w / frame;
@@ -314,12 +343,14 @@ final class AudioLink {
             } catch (IOException | RuntimeException e) {
                 if (running) Log.d(TAG, "audio link reconnect", e);
             } finally {
+                setPlaying(false);
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
                 }
                 if (track != null) track.release();
             }
+            if (!running) return;
             try {
                 Thread.sleep(500);
             } catch (InterruptedException e) {

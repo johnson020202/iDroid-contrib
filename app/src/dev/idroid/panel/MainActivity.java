@@ -30,7 +30,7 @@ public final class MainActivity extends Activity {
     private PanelLink link;
     private MicLink mic;
     private MotionLink motionLink;
-    private AudioLink sound;
+    private AudioLink sound;  // non-phone panels only; the phone speaker belongs to Kernel
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
@@ -163,6 +163,11 @@ public final class MainActivity extends Activity {
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
     private final java.lang.ref.WeakReference<MainActivity> self = new java.lang.ref.WeakReference<>(this);
     private static java.lang.ref.WeakReference<MainActivity> visible;
+    private static int ringerReceivers;  // main thread, including overlapping Activities
+
+    static boolean hasRingerReceiver() {
+        return ringerReceivers != 0;
+    }
 
     /** Closes this task when Settings shuts down all instances. */
     static void closeTask() {
@@ -922,13 +927,14 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        final AudioLink startSound = new AudioLink();
+        final Device device = Device.current(app);
+        final AudioLink startSound = device == Device.PHONE ? null : new AudioLink();
         sound = startSound;
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
+            Kernel.State state = Kernel.bootPanel(app, device);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
                 runOnUiThread(() -> {
@@ -942,7 +948,8 @@ public final class MainActivity extends Activity {
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             if (state != Kernel.State.FAILED) {
                 startLink.start(PanelLink.socketPath(app));
-                startSound.start(app, AudioLink.socketPath(app));
+                if (startSound != null && state == Kernel.State.RUNNING)
+                    startSound.start(app, new java.io.File(device.home(app), "audio.sock"));
             }
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link
@@ -975,7 +982,7 @@ public final class MainActivity extends Activity {
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
-        haptics = HapticLink.open(this, startSound::outputLatencyMs);
+        haptics = HapticLink.open(this, startSound == null ? Kernel::phoneLatencyMs : startSound::outputLatencyMs);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : this::decideReturn);
         linkDecided = false;  // the answer comes with this connection, before one of its records
@@ -987,6 +994,7 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
+        ++ringerReceivers;
         android.content.IntentFilter powerSave = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSave, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(powerSaveMode, powerSave);
@@ -1200,6 +1208,7 @@ public final class MainActivity extends Activity {
         panel.sampleFrames();
         if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
+        --ringerReceivers;
         unregisterReceiver(powerSaveMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();

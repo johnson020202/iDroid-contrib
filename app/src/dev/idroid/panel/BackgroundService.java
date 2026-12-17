@@ -26,6 +26,56 @@ public final class BackgroundService extends Service {
     private static final int NOTIFICATION = 2;
 
     private static volatile BackgroundService running;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private Notification notification;
+    private boolean media;
+
+    // Reuse the guest's notification. Never start a new service from a background
+    // audio thread, or change types for every key click and short PCM gap.
+    static void playbackChanged() {
+        BackgroundService s = running;
+        if (s == null || android.os.Build.VERSION.SDK_INT < 29) return;
+        s.main.removeCallbacks(s.updatePlayback);
+        s.main.postDelayed(s.updatePlayback, Kernel.phonePlaying() ? 500 : 2000);
+    }
+
+    private final Runnable updatePlayback = () -> {
+        if (running != this || notification == null) return;
+        boolean active = Kernel.phonePlaying();
+        if (active == media) return;
+        try {
+            foreground(active);
+        } catch (RuntimeException e) {
+            Log.w("iDroid", "cannot update foreground audio type", e);
+        }
+    };
+
+    private void foreground(boolean active) {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            int types = android.os.Build.VERSION.SDK_INT >= 34
+                    ? android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0;
+            if (active) types |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+            startForeground(NOTIFICATION, notification, types);
+        } else {
+            startForeground(NOTIFICATION, notification);
+        }
+        media = active;
+    }
+
+    // While visible, PanelLink sends the switch position on every handshake and change.
+    private final android.content.BroadcastReceiver ringer = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (!MainActivity.hasRingerReceiver()) Kernel.backgroundRinger(getApplicationContext());
+        }
+    };
+
+    @Override public void onCreate() {
+        super.onCreate();
+        android.content.IntentFilter filter = new android.content.IntentFilter(
+                android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(ringer, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(ringer, filter);
+    }
 
     static void start(Context c) {
         try {
@@ -56,14 +106,16 @@ public final class BackgroundService extends Service {
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, CHANNEL)
+        notification = new Notification.Builder(this, CHANNEL)
+                .setOnlyAlertOnce(true)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
                 .setContentText(getString(R.string.running_text))
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();
-        startForeground(NOTIFICATION, n);
+        foreground(media && Kernel.phonePlaying());
+        if (Kernel.phonePlaying() != media) playbackChanged();
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
     }
@@ -101,6 +153,8 @@ public final class BackgroundService extends Service {
 
     @Override
     public void onDestroy() {
+        main.removeCallbacks(updatePlayback);
+        unregisterReceiver(ringer);
         if (running == this) running = null;
         super.onDestroy();
     }

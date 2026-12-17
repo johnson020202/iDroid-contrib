@@ -225,8 +225,14 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
   root. Apps then ask `locationd`, which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
-  `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
-  and Android's media volume scales on top.
+  `AudioTrack`. The iPhone speaker belongs to the running boot, not its panel Activity:
+  Home, screen off and Activity recreation leave one audio reader connected. Silence stops
+  the track. Sustained playback adds the media playback type to the existing foreground
+  service; short gaps do not churn the notification. No extra wake lock or display client
+  is kept alive. Guest exit or device switch closes the reader. Other panels still own their
+  speaker while visible. Microphone capture and haptics do not follow the speaker into
+  the background. iOS controls its own volume with the volume keys, and Android's media
+  volume scales on top.
 - **Haptics (`HapticLink.java`).** iOS synthesizes its haptics as a waveform and plays it on an
   audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
   driver opens `/dev/idroid-haptic` while iOS runs that device, and `ikernel` connects it to

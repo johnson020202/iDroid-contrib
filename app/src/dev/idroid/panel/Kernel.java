@@ -87,6 +87,7 @@ final class Kernel {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) {
             if (Device.current(c).ios()) WifiLink.start(c);
+            if (Device.current(c) == Device.PHONE) TelephonyLink.start(c);
             return State.RUNNING;
         }
         gpuRequired = false;
@@ -106,11 +107,13 @@ final class Kernel {
                     reattachBoot = ++generation;
                 }
                 WifiLink.start(c);
+                if (current == Device.PHONE) TelephonyLink.start(c);
                 watchReattached(c.getApplicationContext(), reattachBoot);
             }
             return State.RUNNING;
         }
         WifiLink.stop();
+        TelephonyLink.stop();
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -267,6 +270,7 @@ final class Kernel {
             saveMacPanelSpec(c, macPanelSpec);
             Log.i(TAG, "booted: " + ikernel);
             if (device.ios()) WifiLink.start(c);
+            if (device == Device.PHONE) TelephonyLink.start(c);
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
@@ -407,6 +411,7 @@ final class Kernel {
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
         WifiLink.stop();
+        TelephonyLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -615,6 +620,7 @@ final class Kernel {
             synchronized (Kernel.class) {
                 if (process != p) return;  // an old watcher must not stop a newer boot's listener
                 closeVideo();  // includes an unexpected exit, with no reboot marker
+                TelephonyLink.stop();
             }
             boolean restart;
             boolean unexpectedExit = false;
@@ -730,6 +736,7 @@ final class Kernel {
                         ++generation;
                     }
                     WifiLink.stop();
+                    TelephonyLink.stop();
                     return;
                 }
             }
@@ -742,6 +749,7 @@ final class Kernel {
     static synchronized void shutdown() {
         BackgroundService.stop();
         WifiLink.stop();
+        TelephonyLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();

@@ -1260,6 +1260,16 @@ Sys do_fcntl(const uint64_t* a) {
     case 85:   // F_BARRIERFSYNC
     case 101:  // F_SPECULATIVE_READ
       return Sys::ok();
+    case 68: { // F_SETSTATICCONTENT: advisory storage hint used by CoreMedia's FigFile cache
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+      if (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode) || fd_is_disk(fd, &st))
+        return Sys::fail(d::ENODEV_);
+      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) ||
+          (S_ISFIFO(st.st_mode) && !anonymous_pipe(fd)))
+        return Sys::ok();
+      return Sys::fail(d::EBADF_);
+    }
     case 59:   // F_ADDSIGS
     case 61:   // F_ADDFILESIGS
     case 97:   // F_ADDFILESIGS_RETURN (dyld: code signature registered; nothing to check)

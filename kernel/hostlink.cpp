@@ -174,6 +174,11 @@ void* touch_main(void* arg) {
       in.kind = Input::kDeviceMotion;
       memcpy(in.motion, pkt + 4, 40);  // 48-byte record: magic + 10 floats + padding
       in.time_ns = at;
+    } else if (magic == kPedometerMagic) {
+      in.kind = Input::kPedometer;
+      static_assert(sizeof(Input::Pedometer) == 44);
+      memcpy(&in.pedometer, pkt + 4, sizeof(in.pedometer));
+      in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);

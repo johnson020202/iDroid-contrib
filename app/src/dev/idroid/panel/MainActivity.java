@@ -358,7 +358,10 @@ public final class MainActivity extends Activity {
         }
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
+        if (device.ios()) {
+            // Ask for Location Services once; chain Activity Recognition after so dialogs do not collide.
+            if (!LocationLink.ask(this)) MotionSensors.askActivityRecognition(this);
+        }
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
                 if (orientationLock != null) orientationLock.onHomeReady();
@@ -1040,6 +1043,7 @@ public final class MainActivity extends Activity {
         if (macExternal != null) macExternal.start();
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
+        if (link != null) link.refreshActivityRecognition();
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);
     }
@@ -1160,8 +1164,12 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
-        else if (request == LocationLink.REQUEST && Device.current(this).ios())
+        else if (request == LocationLink.REQUEST && Device.current(this).ios()) {
             LocationLink.start(this);
+            MotionSensors.askActivityRecognition(this);
+        } else if (request == MotionSensors.REQUEST_ACTIVITY_RECOGNITION && link != null) {
+            link.refreshActivityRecognition();
+        }
     }
 
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */

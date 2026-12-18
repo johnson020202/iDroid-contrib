@@ -2,7 +2,10 @@
 
 package dev.idroid.panel;
 
+import android.Manifest;
+import android.app.Activity;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -30,7 +33,10 @@ import android.view.WindowManager;
  * rate and the linear acceleration) and which way up the phone is held, from gravity.
  */
 final class MotionSensors implements SensorEventListener {
-    static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4, ORIENTATION = 5;
+    static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4, ORIENTATION = 5,
+            BAROMETER = 6, PEDOMETER = 7;
+    static final int REQUEST_ACTIVITY_RECOGNITION = 42;
+    private static final String ACTIVITY_ASKED = "activity-recognition-asked";
     // 200 Hz: faster needs HIGH_SAMPLING_RATE_SENSORS (Android 12), and iOS asks 100 at most.
     private static final int FASTEST_US = 5000;
     private static final float G = SensorManager.GRAVITY_EARTH;
@@ -40,7 +46,14 @@ final class MotionSensors implements SensorEventListener {
     private final DisplayManager displayManager;
     private final PanelLink link;
     private final Sensor[] sensors = new Sensor[4];
-    private final int[] micros = new int[6];  // what each is on at; 0: off
+    private final int[] micros = new int[8];  // what each is on at; 0: off
+    private final Sensor barometer, stepCounter, stepDetector;
+    private final FitnessTracker fitness = new FitnessTracker();
+    private boolean barometerRegistered;
+    private boolean hwPedometerRegistered;
+    private boolean accelFallbackRegistered;
+    private long lastBarometerSentNs;
+    private final Runnable pedometerFlush = this::flushPedometer;
     private final HandlerThread thread = new HandlerThread("motion-sensors");
     private final Handler handler;
     private final DisplayManager.DisplayListener displayListener;
@@ -59,6 +72,9 @@ final class MotionSensors implements SensorEventListener {
         rate = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         userAcceleration = manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
         gravity = sensors[ACCELEROMETER];
+        barometer = manager.getDefaultSensor(Sensor.TYPE_PRESSURE);
+        stepCounter = manager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER);
+        stepDetector = manager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR);
         thread.start();
         handler = new Handler(thread.getLooper());
         displayListener = new DisplayManager.DisplayListener() {
@@ -75,10 +91,35 @@ final class MotionSensors implements SensorEventListener {
         return s != null ? s : manager.getDefaultSensor(otherwise);
     }
 
+    /** True when hardware step counter/detector sensors can be read. */
+    static boolean activityRecognitionGranted(Context c) {
+        if (Build.VERSION.SDK_INT < 29) return true;
+        return c.checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Asks for ACTIVITY_RECOGNITION once on Android 10+ so hardware step sensors work. */
+    static void askActivityRecognition(Activity a) {
+        if (Build.VERSION.SDK_INT < 29 || activityRecognitionGranted(a)) return;
+        android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.getBoolean(ACTIVITY_ASKED, false)) return;
+        prefs.edit().putBoolean(ACTIVITY_ASKED, true).apply();
+        a.requestPermissions(new String[] {Manifest.permission.ACTIVITY_RECOGNITION}, REQUEST_ACTIVITY_RECOGNITION);
+    }
+
+    /** Re-evaluates hardware pedometer registration after ACTIVITY_RECOGNITION changes. */
+    synchronized void refreshActivityRecognition() {
+        if (micros[PEDOMETER] != 0) syncFitnessSensors();
+    }
+
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     synchronized void rate(int sensor, int us) {
-        if (sensor < 1 || sensor > 5 || micros[sensor] == us) return;
+        if (sensor < 1 || sensor > PEDOMETER || micros[sensor] == us) return;
         if (us != 0) refreshDisplayRotation();
+        if (sensor == BAROMETER || sensor == PEDOMETER) {
+            micros[sensor] = us;
+            syncFitnessSensors();
+            return;
+        }
         if (sensor == DEVICE_MOTION) {
             if (rotation == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(motion);
@@ -126,8 +167,14 @@ final class MotionSensors implements SensorEventListener {
         manager.unregisterListener(this);
         manager.unregisterListener(motion);
         manager.unregisterListener(orientation);
+        manager.unregisterListener(fitnessListener);
         handler.removeCallbacks(pulseFollowup);
+        handler.removeCallbacks(pedometerFlush);
         java.util.Arrays.fill(micros, 0);
+        barometerRegistered = false;
+        hwPedometerRegistered = false;
+        accelFallbackRegistered = false;
+        lastBarometerSentNs = 0;
         flatOrientation = 0;
         pendingResync = false;
         reportOrientation = false;
@@ -354,6 +401,104 @@ final class MotionSensors implements SensorEventListener {
                 } else {
                     link.sensor(0, ORIENTATION, cur, 0, 1);
                 }
+            }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
+
+    private void syncFitnessSensors() {
+        boolean wantBaro = micros[BAROMETER] != 0 || micros[PEDOMETER] != 0;
+        boolean wantPed = micros[PEDOMETER] != 0;
+
+        if (barometer != null) {
+            if (wantBaro && !barometerRegistered) {
+                barometerRegistered = manager.registerListener(fitnessListener, barometer, 200_000, handler);
+            } else if (!wantBaro && barometerRegistered) {
+                manager.unregisterListener(fitnessListener, barometer);
+                barometerRegistered = false;
+            }
+        }
+
+        boolean canHwPed = wantPed && activityRecognitionGranted(context)
+                && (stepCounter != null || stepDetector != null);
+        if (canHwPed) {
+            if (accelFallbackRegistered && gravity != null) {
+                manager.unregisterListener(fitnessListener, gravity);
+                accelFallbackRegistered = false;
+            }
+            if (!hwPedometerRegistered) {
+                boolean ok = false;
+                if (stepCounter != null) {
+                    ok |= manager.registerListener(fitnessListener, stepCounter,
+                            SensorManager.SENSOR_DELAY_NORMAL, handler);
+                }
+                if (stepDetector != null) {
+                    ok |= manager.registerListener(fitnessListener, stepDetector,
+                            SensorManager.SENSOR_DELAY_NORMAL, handler);
+                }
+                hwPedometerRegistered = ok;
+            }
+        } else {
+            if (hwPedometerRegistered) {
+                if (stepCounter != null) manager.unregisterListener(fitnessListener, stepCounter);
+                if (stepDetector != null) manager.unregisterListener(fitnessListener, stepDetector);
+                hwPedometerRegistered = false;
+            }
+            if (wantPed && gravity != null && !accelFallbackRegistered) {
+                accelFallbackRegistered = manager.registerListener(fitnessListener, gravity, 40_000, handler);
+            } else if (!wantPed && accelFallbackRegistered && gravity != null) {
+                manager.unregisterListener(fitnessListener, gravity);
+                accelFallbackRegistered = false;
+            }
+        }
+
+        handler.removeCallbacks(pedometerFlush);
+        if (wantPed) {
+            handler.post(pedometerFlush);
+        }
+    }
+
+    private void flushPedometer() {
+        int periodUs;
+        synchronized (this) {
+            periodUs = micros[PEDOMETER];
+        }
+        if (periodUs == 0) return;
+        long now = System.nanoTime();
+        FitnessTracker.Snapshot snap = fitness.pollSnapshot(now);
+        if (snap != null) link.pedometer(now, snap);
+        long delayMs = Math.max(500L, Math.min(periodUs / 1000L, 2000L));
+        handler.postDelayed(pedometerFlush, delayMs);
+    }
+
+    private final SensorEventListener fitnessListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+            Sensor s = e.sensor;
+            if (s == barometer) {
+                FitnessTracker.BarometerSample sample = fitness.onPressure(e.values[0], nanos);
+                if (sample == null) return;
+                int baroUs;
+                synchronized (MotionSensors.this) {
+                    baroUs = micros[BAROMETER];
+                }
+                if (baroUs != 0) {
+                    long minGapNs = Math.max(200_000_000L, baroUs * 1000L);
+                    if (lastBarometerSentNs == 0 || nanos - lastBarometerSentNs >= minGapNs) {
+                        lastBarometerSentNs = nanos;
+                        link.sensor(nanos, BAROMETER, sample.pressurePa, sample.altitudeM, 0f);
+                    }
+                }
+            } else if (s == stepCounter) {
+                fitness.onStepCounter((long) e.values[0], nanos);
+            } else if (s == stepDetector) {
+                fitness.onStepDetector(nanos);
+            } else if (s == gravity) {
+                fitness.onAccelerometer(e.values[0], e.values[1], e.values[2], nanos);
             }
         }
 

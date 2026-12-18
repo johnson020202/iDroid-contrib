@@ -41,15 +41,16 @@ final class LocationLink {
     /**
      * Asks for the permission once, at the first start where it is not granted: a no is
      * remembered here, and the user can still grant it later in Android's settings (start
-     * checks the grant each time).
+     * checks the grant each time). Returns true if a permission dialog was requested.
      */
-    static void ask(Activity a) {
-        if (granted(a)) return;
+    static boolean ask(Activity a) {
+        if (granted(a)) return false;
         android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        if (prefs.getBoolean(ASKED, false)) return;
+        if (prefs.getBoolean(ASKED, false)) return false;
         prefs.edit().putBoolean(ASKED, true).apply();
         a.requestPermissions(new String[] {Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST);
+        return true;
     }
 
     static boolean granted(Context c) {

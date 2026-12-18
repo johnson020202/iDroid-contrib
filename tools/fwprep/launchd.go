@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v30\n"
+const launchdPruneVersion = "p1-2-v31\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -145,9 +145,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
 	"com.apple.triald",
-	"com.apple.fitcore",
-	"com.apple.fitcore.session",
-	"com.apple.activityawardsd",
 	"com.apple.activitysharingd",
 
 	// Thread.
@@ -192,10 +189,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Routine / Maps Push / Health / BLE Beaconing / Crowdsourcing.
+	// Routine / Maps Push / BLE Beaconing / Crowdsourcing.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
-	"com.apple.healthd",
 	"com.apple.findmy.findmybeaconingd",
 	"com.apple.pipelined",
 
@@ -390,6 +386,10 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
 	"com.apple.dmd",
+	"com.apple.healthd",
+	"com.apple.fitcore",
+	"com.apple.fitcore.session",
+	"com.apple.activityawardsd",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -623,6 +623,10 @@ var watchDisabledLabels = []string{
 	"com.apple.homed",
 	"com.apple.rapportd",
 	"com.apple.healthlited",
+	"com.apple.healthd",
+	"com.apple.fitcore",
+	"com.apple.fitcore.session",
+	"com.apple.activityawardsd",
 	"com.apple.locationd",
 }
 

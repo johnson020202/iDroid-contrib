@@ -15,9 +15,9 @@ int main() {
   std::vector<uint8_t> stream;
   std::vector<size_t> sizes;
   for (int i = 0; i < 16; ++i) {
-    for (uint32_t magic : {0x4d544449u, 0x43544449u, 0x4e534449u, 0x4d444449u, 0x50544449u}) {
+    for (uint32_t magic : {0x4d544449u, 0x43544449u, 0x4e534449u, 0x4d444449u, 0x44504449u, 0x50544449u}) {
       size_t pos = stream.size();
-      sizes.push_back(magic == 0x4d444449u ? 48 : 20);
+      sizes.push_back((magic == 0x4d444449u || magic == 0x44504449u) ? 48 : 20);
       stream.resize(pos + sizes.back());
       memcpy(stream.data() + pos, &magic, 4);
       for (size_t j = pos + 4; j < stream.size(); ++j) stream[j] = static_cast<uint8_t>(j);

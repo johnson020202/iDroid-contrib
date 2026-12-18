@@ -30,6 +30,7 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int PEDOMETER = 0x44504449;    // 'IDPD'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
     private static final int CURSOR_IMAGE = 0x42434449;   // 'IDCB'
     private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
@@ -105,6 +106,12 @@ final class PanelLink {
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
         if (ms != null) ms.refreshDisplayRotation();
+    }
+
+    void refreshActivityRecognition() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.refreshActivityRecognition();
     }
 
     /** True once the activity has retired this link, not on a temporary disconnect. */
@@ -208,6 +215,24 @@ final class PanelLink {
         ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
         for (float v : m) b.putFloat(v);
         sendSensor(nanos, b.putInt(0));
+    }
+
+    /** Pedometer / motion-coprocessor snapshot (hostlink.h). */
+    void pedometer(long nanos, FitnessTracker.Snapshot s) {
+        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(PEDOMETER)
+                .putInt(s.steps)
+                .putInt(s.deltaSteps)
+                .putInt(s.floorsAscended)
+                .putInt(s.floorsDescended)
+                .putInt(s.elevAscendedCm)
+                .putInt(s.elevDescendedCm)
+                .putFloat(s.strideM)
+                .putFloat(s.cadence)
+                .putFloat(s.activeTimeS)
+                .putFloat(s.pressurePa)
+                .putInt(s.flags());
+        sendInput(true, nanos, b);
     }
 
     void key(int usage, boolean down) {

@@ -2189,6 +2189,7 @@ namespace {
 // the host over the panel link.
 
 constexpr uint32_t kHidEventServiceClientType = 0x65737563;  // 'esuc'
+constexpr uint32_t kAppleSpuClientType = 0x61737564;         // 'asud'
 constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // IODataQueueMemory: u32 queueSize, u32 head, u32 tail, entries (u32 size, data). After
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
@@ -2203,7 +2204,7 @@ constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerCo
 // Apple's motion page, and the sensor page's device orientation.
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
-constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
+constexpr uint32_t kUsageMotionCoprocessor = 0x01, kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -2743,6 +2744,251 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
 }
 
+// User devices and the event system live in different guest processes. Deliver reports
+// in order to the process that owns the consumer service's IODataQueue and Mach port.
+struct ButtonReport { uint64_t timestamp; bool down; };
+struct ButtonReports {
+  shm::Lock lock;
+  std::atomic<uint32_t> changed;
+  std::atomic<uint32_t> orientation;   // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  std::atomic<uint32_t> cma_open_gen;  // bumped when locationd opens cma SPU user client
+  uint32_t head, count;
+  ButtonReport pending[32];
+};
+ButtonReports* g_buttons;
+pid_t g_button_reader;
+
+// Motion coprocessor (AOP / CMA, usage pair 0xFF0C / 0x01) replies delivered to
+// locationd as kIOHIDEventTypeVendorDefined events. Packet type bytes, sizes, and field
+// offsets match locationd's CMMotionCoprocessorReply visitor.
+struct CmaTimeSyncReply {
+  uint8_t type;  // 0xb0
+  uint64_t mach_timestamp;
+  uint64_t oscar_timestamp;
+} __attribute__((packed));
+static_assert(sizeof(CmaTimeSyncReply) == 17);
+
+struct CmaKFFilteredPressureReply {
+  uint8_t type;  // 0x34
+  float filtered_pressure_pa;
+  uint64_t pressure_timestamp_us;
+  float temperature_c;
+  float temperature_deriv;
+  float pressure_var;
+  float kf_elevation_m;
+  float abs_alt_unc_m;
+  uint64_t kf_timestamp_us;
+  uint64_t now_aop_us;
+} __attribute__((packed));
+static_assert(sizeof(CmaKFFilteredPressureReply) == 49);
+
+struct CmaStepCountUpdateReply {
+  uint8_t type;  // 0x04
+  uint8_t stride_cm;
+  uint8_t arm_constrained;
+  int8_t flight_state;
+  uint32_t step_count;
+  uint32_t floors_ascended;
+  uint32_t floors_descended;
+  uint32_t elev_ascended_cm;
+  uint32_t elev_descended_cm;
+  uint32_t reserved18;
+  float pace;
+  float active_time;
+  uint8_t delta_steps;
+  uint8_t false_step_flags;
+  uint8_t false_steps_suppressed;
+  uint8_t pad27;
+  float current_cadence;
+  int32_t rel_time_last_step_us;
+  int32_t rel_start_time_us;
+  uint16_t flight_fail_flags;
+  int16_t pressure_temp;
+  float pressure_amplitude;
+  float avg_filtered_pressure;
+} __attribute__((packed));
+static_assert(sizeof(CmaStepCountUpdateReply) == 64);
+
+struct CmaCoarseElevationReply {
+  uint8_t type;  // 0x17
+  uint64_t now_ul;
+  uint64_t start_time_ul;
+  uint32_t elev_ascended_cm;
+} __attribute__((packed));
+static_assert(sizeof(CmaCoarseElevationReply) == 21);
+
+struct CmaMotionStateUpdateReply {
+  uint8_t type;  // 0x03
+  uint8_t confidence;
+  uint8_t mounted;
+  uint8_t mounted_conf;
+  uint32_t motion_type;
+  uint8_t exit_state;
+  uint8_t is_vehicular;
+  uint8_t is_moving;
+  uint8_t turn;
+  uint32_t pad0c;
+  uint64_t now_ul;
+  uint64_t start_time_ul;
+  uint32_t seq;
+  uint8_t raw_motion_type;
+  uint8_t raw_conf;
+  uint8_t rest[67];
+} __attribute__((packed));
+static_assert(sizeof(CmaMotionStateUpdateReply) == 105);
+
+struct HidVendorDefinedPrefix {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+} __attribute__((packed));
+static_assert(sizeof(HidVendorDefinedPrefix) == 56);
+
+struct CmaState {
+  bool time_synced = false;
+  uint64_t last_time_sync_us = 0;
+  uint32_t seen_open_gen = 0;
+  uint32_t last_elev_ascended_cm = 0;
+  uint32_t last_motion_state = 0;
+  uint64_t motion_start_us = 0;
+  uint32_t motion_seq = 0;
+  bool has_pedometer = false;
+  hostlink::Input::Pedometer last_pedometer{};
+} g_cma;  // under g_hid_lock
+
+uint64_t aop_micros_of(uint64_t mach_ts) {
+  return mach_ts * 1000000ull / commpage::kFrequency;
+}
+
+void cma_enqueue_raw(HidService& d, const void* payload, uint32_t len, uint64_t mach_ts) {
+  if (len == 0 || len > 192) return;
+  uint8_t buf[sizeof(HidVendorDefinedPrefix) + 192];
+  HidVendorDefinedPrefix hdr{};
+  hdr.h = {mach_ts, g_nodes[d.node].id, 1, 0, 1};
+  hdr.size = static_cast<uint32_t>(sizeof(HidVendorDefinedPrefix) - sizeof(HidEventHeader) + len);
+  hdr.type = 1;  // kIOHIDEventTypeVendorDefined
+  hdr.options = 1;
+  hdr.usage_page = kUsagePageAppleVendorMotion;
+  hdr.usage = kUsageMotionCoprocessor;
+  hdr.length = len;
+  memcpy(buf, &hdr, sizeof hdr);
+  memcpy(buf + sizeof hdr, payload, len);
+  hid_enqueue(d, buf, static_cast<uint32_t>(sizeof hdr + len));
+}
+
+void cma_ensure_time_sync(HidService& d, uint64_t mach_ts, uint64_t aop_us) {
+  const uint32_t open_gen = g_buttons ? g_buttons->cma_open_gen.load(std::memory_order_acquire) : 0;
+  if (open_gen != g_cma.seen_open_gen) {
+    g_cma.seen_open_gen = open_gen;
+    g_cma.time_synced = false;
+    g_cma.motion_seq = 0;  // re-seed motion state for freshly opened locationd
+  }
+  if (g_cma.time_synced && aop_us >= g_cma.last_time_sync_us &&
+      aop_us - g_cma.last_time_sync_us < 10000000ull)
+    return;
+  CmaTimeSyncReply sync{};
+  sync.type = 0xb0;
+  sync.mach_timestamp = mach_ts;
+  sync.oscar_timestamp = aop_us;
+  cma_enqueue_raw(d, &sync, sizeof sync, mach_ts);
+  g_cma.time_synced = true;
+  g_cma.last_time_sync_us = aop_us;
+}
+
+void pedometer_from_host(HidService& d, const hostlink::Input::Pedometer& in, uint64_t time_ns);
+
+void barometer_from_host(HidService& d, float pressure_pa, float altitude_m, uint64_t time_ns) {
+  if (!(pressure_pa > 10000.f && pressure_pa < 150000.f)) return;
+  const uint64_t mach_ts = mach_time_of(d.input_time, time_ns);
+  const uint64_t aop_us = aop_micros_of(mach_ts);
+  const uint32_t prev_gen = g_cma.seen_open_gen;
+  cma_ensure_time_sync(d, mach_ts, aop_us);
+  CmaKFFilteredPressureReply p{};
+  p.type = 0x34;
+  p.filtered_pressure_pa = pressure_pa;
+  p.pressure_timestamp_us = aop_us;
+  p.temperature_c = 25.0f;
+  p.pressure_var = 1.0f;
+  p.kf_elevation_m = std::isfinite(altitude_m) ? altitude_m : 0.0f;
+  p.abs_alt_unc_m = 2.0f;
+  p.kf_timestamp_us = aop_us;
+  p.now_aop_us = aop_us;
+  cma_enqueue_raw(d, &p, sizeof p, mach_ts);
+  if (g_cma.seen_open_gen != prev_gen && g_cma.has_pedometer) {
+    hostlink::Input::Pedometer replay = g_cma.last_pedometer;
+    replay.delta_steps = 0;
+    pedometer_from_host(d, replay, time_ns);
+  }
+}
+
+void pedometer_from_host(HidService& d, const hostlink::Input::Pedometer& in, uint64_t time_ns) {
+  g_cma.has_pedometer = true;
+  g_cma.last_pedometer = in;
+  const uint64_t mach_ts = mach_time_of(d.input_time, time_ns);
+  const uint64_t aop_us = aop_micros_of(mach_ts);
+  cma_ensure_time_sync(d, mach_ts, aop_us);
+
+  const uint32_t interval_ms = (in.flags >> 16) & 0xffffu;
+  const uint32_t interval_us = std::clamp(interval_ms ? interval_ms * 1000u : 1000000u, 100000u, 10000000u);
+  const float stride_m = std::isfinite(in.stride_m) ? std::clamp(in.stride_m, 0.30f, 2.00f) : 0.72f;
+  const float cadence = std::isfinite(in.cadence) && in.cadence > 0.f ? in.cadence : 0.f;
+  const float speed_mps = cadence * stride_m;
+
+  CmaStepCountUpdateReply sc{};
+  sc.type = 0x04;
+  sc.stride_cm = static_cast<uint8_t>(std::lround(stride_m * 100.f));
+  sc.step_count = in.steps;
+  sc.floors_ascended = in.floors_ascended;
+  sc.floors_descended = in.floors_descended;
+  sc.elev_ascended_cm = in.elev_ascended_cm;
+  sc.elev_descended_cm = in.elev_descended_cm;
+  sc.pace = speed_mps > 0.05f ? 1.0f / speed_mps : 0.0f;
+  sc.active_time = std::isfinite(in.active_time_s) && in.active_time_s > 0.f ? in.active_time_s : 0.f;
+  sc.delta_steps = static_cast<uint8_t>(std::min(in.delta_steps, 255u));
+  sc.current_cadence = cadence;
+  sc.rel_time_last_step_us = 0;
+  sc.rel_start_time_us = static_cast<int32_t>(interval_us);
+  sc.pressure_temp = 2500;
+  sc.avg_filtered_pressure = (in.pressure_pa > 10000.f && in.pressure_pa < 150000.f) ? in.pressure_pa : 101325.f;
+  cma_enqueue_raw(d, &sc, sizeof sc, mach_ts);
+
+  if (in.elev_ascended_cm > g_cma.last_elev_ascended_cm) {
+    CmaCoarseElevationReply ce{};
+    ce.type = 0x17;
+    ce.now_ul = aop_us;
+    ce.start_time_ul = aop_us > interval_us ? aop_us - interval_us : 0;
+    ce.elev_ascended_cm = in.elev_ascended_cm - g_cma.last_elev_ascended_cm;
+    cma_enqueue_raw(d, &ce, sizeof ce, mach_ts);
+    g_cma.last_elev_ascended_cm = in.elev_ascended_cm;
+  }
+
+  const uint32_t state = in.flags & 0xffu;
+  const uint8_t conf = static_cast<uint8_t>(std::min((in.flags >> 8) & 0xffu, 2u));
+  if (state != 0 && (state != g_cma.last_motion_state || g_cma.motion_seq == 0)) {
+    g_cma.last_motion_state = state;
+    g_cma.motion_start_us = aop_us;
+    ++g_cma.motion_seq;
+    uint32_t motion_type = 0;
+    uint8_t is_moving = 0;
+    if (state == 1) { motion_type = 0x02; is_moving = 0; }       // kTypeStatic
+    else if (state == 2) { motion_type = 0x10; is_moving = 1; }  // kTypeWalking
+    else if (state == 3) { motion_type = 0x40; is_moving = 1; }  // kTypeRunning
+    CmaMotionStateUpdateReply ms{};
+    ms.type = 0x03;
+    ms.confidence = conf;
+    ms.motion_type = motion_type;
+    ms.is_moving = is_moving;
+    ms.now_ul = aop_us;
+    ms.start_time_ul = g_cma.motion_start_us;
+    ms.seq = g_cma.motion_seq;
+    ms.raw_motion_type = static_cast<uint8_t>(motion_type);
+    ms.raw_conf = conf;
+    cma_enqueue_raw(d, &ms, sizeof ms, mach_ts);
+  }
+}
+
 // The host's motion sensors: their services' usages and the events they report.
 struct MotionSensor {
   hostlink::Sensor sensor;
@@ -2872,19 +3118,6 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   }
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }
-
-// User devices and the event system live in different guest processes. Deliver reports
-// in order to the process that owns the consumer service's IODataQueue and Mach port.
-struct ButtonReport { uint64_t timestamp; bool down; };
-struct ButtonReports {
-  shm::Lock lock;
-  std::atomic<uint32_t> changed;
-  std::atomic<uint32_t> orientation;  // latest UIDeviceOrientation (1..6, 0=unset -> 1)
-  uint32_t head, count;
-  ButtonReport pending[32];
-};
-ButtonReports* g_buttons;
-pid_t g_button_reader;
 
 // Under g_hid_lock. The ringer is a persistent switch, handled separately.
 std::map<uint32_t, std::set<int>> g_key_sources;
@@ -3095,6 +3328,11 @@ void input_from_host(const hostlink::Input& in) {
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) wheel_from_host(*d, in.y, in.x);
   } else if (in.kind == hostlink::Input::kSensor) {
+    if (static_cast<int>(in.a) == hostlink::kBarometer) {
+      if (HidService* d = hid_service_for(kUsagePageAppleVendorMotion, kUsageMotionCoprocessor))
+        barometer_from_host(*d, in.x, in.y, in.time_ns);
+      return;
+    }
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
       if (m.sensor == hostlink::kOrientation) {
@@ -3117,6 +3355,9 @@ void input_from_host(const hostlink::Input& in) {
   } else if (in.kind == hostlink::Input::kDeviceMotion) {
     static const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
     if (node >= 0) device_motion_from_host(node, in.motion, in.time_ns);
+  } else if (in.kind == hostlink::Input::kPedometer) {
+    if (HidService* d = hid_service_for(kUsagePageAppleVendorMotion, kUsageMotionCoprocessor))
+      pedometer_from_host(*d, in.pedometer, in.time_ns);
   }
 }
 
@@ -3676,8 +3917,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
-        std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        bool start_cma = false;
+        {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          HidService* h = hid_service(conn->node);
+          h->notify_port = rq.nports ? rq.ports[0] : 0;
+          start_cma = h->notify_port != 0 &&
+                      h->usage_page == kUsagePageAppleVendorMotion &&
+                      h->usage == kUsageMotionCoprocessor;
+        }
+        if (start_cma) {
+          hostlink::sensor_interval(hostlink::kBarometer, 1000000);
+          hostlink::sensor_interval(hostlink::kPedometer, 1000000);
+        }
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -3749,18 +4001,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
       } else if (conforms(g_nodes[node], "IOHIDEventService")) {
-        if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
-        std::lock_guard<std::mutex> hold(g_hid_lock);
-        HidService* h = hid_service(node);
-        if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
-          pthread_t reader;
-          if (create_host_thread(&reader, nullptr, deliver_buttons, nullptr) == 0) {
-            pthread_detach(reader);
-            g_button_reader = getpid();
+        const Value* page = g_nodes[node].props.get("PrimaryUsagePage");
+        const Value* usage = g_nodes[node].props.get("PrimaryUsage");
+        const bool is_cma = page && usage && page->num == kUsagePageAppleVendorMotion &&
+                            usage->num == kUsageMotionCoprocessor;
+        if (is_cma && type == kAppleSpuClientType) {
+          // AppleSPULib user client ('asud') opened by locationd's CLMotionCoprocessor.
+        } else if (type != kHidEventServiceClientType) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        } else {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          HidService* h = hid_service(node);
+          if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
+            pthread_t reader;
+            if (create_host_thread(&reader, nullptr, deliver_buttons, nullptr) == 0) {
+              pthread_detach(reader);
+              g_button_reader = getpid();
+            }
           }
+          hostlink::set_input_sink(input_from_host);
+          hostlink::start();
         }
-        hostlink::set_input_sink(input_from_host);
-        hostlink::start();
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
@@ -4267,10 +4529,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // hang waiting for the next wake instead of activating immediately.
         oscal[0] = 1;
       } else if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
-        // IOHIDEventServiceUserClient: 0 open(options), 1 close, 2 copyEvent(type, options;
-        // the matching event) -> the event. Only the telephony device answers copyEvent,
-        // with the ring/silent switch's position; nothing takes element values.
-        if (selector == 2) {
+        const Value* cma_page = g_nodes[cn.node].props.get("PrimaryUsagePage");
+        const Value* cma_usage = g_nodes[cn.node].props.get("PrimaryUsage");
+        const bool is_cma_spu = cn.type == kAppleSpuClientType && cma_page && cma_usage &&
+                                cma_page->num == kUsagePageAppleVendorMotion &&
+                                cma_usage->num == kUsageMotionCoprocessor;
+        if (is_cma_spu) {
+          // AppleSPULib user client: 0 performCommand, 3 open, 4 close.
+          if (selector == 0 || selector == 3 || selector == 4) {
+            if (selector == 3 && g_buttons)
+              g_buttons->cma_open_gen.fetch_add(1, std::memory_order_release);
+            inband_out = 0;
+            ool_written = 0;
+          } else {
+            out.ret = kIOReturnUnsupported;
+            return true;
+          }
+        } else if (selector == 2) {
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");

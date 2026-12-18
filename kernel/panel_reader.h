@@ -12,6 +12,7 @@
 namespace idroid::hostlink {
 
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kPedometerMagic = 0x44504449;     // 'IDPD'
 
 // One reader per connection. Take whatever is already queued, but never
 // wait for another packet once this one is complete. See hostlink.h.
@@ -24,7 +25,7 @@ class PanelReader {
         const uint8_t* packet = data_ + start_;
         uint32_t magic;
         memcpy(&magic, packet, sizeof magic);
-        const size_t size = magic == kDeviceMotionMagic ? 48 : 20;
+        const size_t size = (magic == kDeviceMotionMagic || magic == kPedometerMagic) ? 48 : 20;
         if (end_ - start_ >= size) {
           start_ += size;
           return packet;

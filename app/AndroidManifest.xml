@@ -29,6 +29,8 @@
          front: asked at the first start, never in the background. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Step counter and step detector sensors for iOS CoreMotion / Fitness (MotionSensors). -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <queries>

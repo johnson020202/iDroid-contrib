@@ -673,6 +673,8 @@ func motionServices(id *ids) []*regNode {
 		hidService(id, "compass", "Compass", 0xFF00, 0x0A, nil),
 		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, vDict{
 			{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}),
+		hidService(id, "cma", "Motion Coprocessor", 0xFF0C, 0x01, vDict{
+			{"IOCFPlugInTypes", vDict{{"3BC5CC87-845E-48AB-A9C2-9436001BA68A", vStr("AppleSPU.kext/PlugIns/AppleSPULib.plugin")}}}}),
 		hidService(id, "orientation", "Device Orientation", 0x20, 0x8A, nil)}
 }
 
@@ -783,7 +785,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "8\n"
+const registryVersion = "9\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

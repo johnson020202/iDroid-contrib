@@ -16,9 +16,9 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
-//     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
-//     a client that connects.
+//     4 device motion, 5 orientation, 6 barometer, 7 pedometer), u32 microseconds between the
+//     samples iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and, for the
+//     sensors that are on, to a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
 //     width * height * 4 bytes of RGBA8888 (sent when the cursor pixels change);
 //   a hardware cursor position: u32 'IDCP', u32 (x_i16 | y_i16 << 16),
@@ -53,6 +53,13 @@
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
 //     gravity, as the accelerometer's), u32 0;
+//   a barometer sample: u32 'IDSN', u32 6 (barometer), f32 pressure (Pascals), f32 barometric
+//     altitude (meters), f32 0;
+//   a pedometer / motion-coprocessor snapshot, 48 bytes: u32 'IDPD', u32 steps, u32 delta_steps,
+//     u32 floors_ascended, u32 floors_descended, u32 elev_ascended_cm, u32 elev_descended_cm,
+//     f32 stride_m, f32 cadence (steps/s), f32 active_time_s, f32 pressure_pa, u32 flags
+//     (bits 0..7 motion_state: 0 unknown, 1 static, 2 walking, 3 running; bits 8..15 confidence
+//     0..2; bits 16..31 batch interval in ms);
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again;
@@ -107,11 +114,43 @@ extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
-enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
-inline constexpr int kSensors = 5;
+enum Sensor : int {
+  kAccelerometer = 1,
+  kGyro = 2,
+  kMagnetometer = 3,
+  kDeviceMotion = 4,
+  kOrientation = 5,
+  kBarometer = 6,
+  kPedometer = 7,
+};
+inline constexpr int kSensors = 7;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
+  struct Pedometer {
+    uint32_t steps;
+    uint32_t delta_steps;
+    uint32_t floors_ascended;
+    uint32_t floors_descended;
+    uint32_t elev_ascended_cm;
+    uint32_t elev_descended_cm;
+    float stride_m;
+    float cadence;
+    float active_time_s;
+    float pressure_pa;
+    uint32_t flags;
+  };
+  enum Kind : uint32_t {
+    kTouch,
+    kTrackpad,
+    kKey,
+    kStylus,
+    kDisconnected,
+    kWheel,
+    kSensor,
+    kDeviceMotion,
+    kPointer,
+    kPedometer,
+  } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
   uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags
   float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
@@ -119,6 +158,7 @@ struct Input {
   float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)
   float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
+  Pedometer pedometer;  // pedometer / motion-coprocessor snapshot ('IDPD')
   uint64_t time_ns;  // touch, stylus, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);

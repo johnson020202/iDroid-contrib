@@ -7,10 +7,12 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstring>
 
 #include "darwin.h"
@@ -93,6 +95,43 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
   }
   if (base) *base = start;
   return static_cast<int64_t>(used);
+}
+
+int preallocate(int fd, Fstore* store) {
+  int fl = fcntl(fd, F_GETFL);
+  if (fl < 0) return d::err(errno);
+  if ((fl & O_ACCMODE) == O_RDONLY) return d::EBADF_;
+  if (d::is_read_only_fd(fd)) return d::EROFS_;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return d::err(errno);
+  if (!S_ISREG(st.st_mode)) return d::EBADF_;
+  // Darwin sys/fcntl.h: F_ALLOCATECONTIG (0x2), F_ALLOCATEALL (0x4), F_ALLOCATEPERSIST (0x8),
+  // F_PEOFPOSMODE (3, requires fst_offset == 0), F_VOLPOSMODE (4, requires fst_offset > 0).
+  constexpr uint32_t kAllocMask = 0x2u | 0x4u | 0x8u;
+  if ((store->flags & ~kAllocMask) != 0 || store->length < 0) return d::EINVAL_;
+  if (store->posmode == 3) {
+    if (store->offset != 0) return d::EINVAL_;
+  } else if (store->posmode == 4) {
+    if (store->offset <= 0) return d::EINVAL_;
+  } else {
+    return d::EINVAL_;
+  }
+  int64_t start = st.st_size > 0 ? st.st_size : 0;
+  if (start > INT64_MAX - store->length) return d::EFBIG_;
+  store->bytesalloc = 0;
+  if (store->length > 0) {
+    if (fallocate(fd, FALLOC_FL_KEEP_SIZE, start, store->length) != 0) {
+      int er = errno;
+      if ((er == EOPNOTSUPP || er == ENOSYS) && !(store->flags & 0x4u)) {
+        // Advisory preallocation on a filesystem without fallocate: report 0 allocated.
+      } else {
+        return d::err(er);
+      }
+    } else {
+      store->bytesalloc = store->length;
+    }
+  }
+  return 0;
 }
 
 }  // namespace idroid::bsd_fd

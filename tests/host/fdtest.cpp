@@ -324,6 +324,59 @@ int main() {
     rmdir(short_dir);
   }
 
+  // F_PREALLOCATE (fcntl cmd 42): preserves logical EOF, validates posmode/offset/flags/O_RDONLY.
+  {
+    char ppath[600];
+    snprintf(ppath, sizeof ppath, "%s/prealloc.bin", root);
+    int pfd = open(ppath, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int rofd = open(ppath, O_RDONLY);
+    check(pfd >= 0 && rofd >= 0, "open F_PREALLOCATE test file");
+    if (pfd >= 0 && rofd >= 0) {
+      bsd_fd::Fstore fs{};
+      fs.flags = 0x2u | 0x4u;  // F_ALLOCATECONTIG | F_ALLOCATEALL
+      fs.posmode = 3;          // F_PEOFPOSMODE
+      fs.offset = 0;
+      fs.length = 8192;
+      int rc = bsd_fd::preallocate(pfd, &fs);
+      struct stat st{};
+      check(rc == 0 && fs.bytesalloc == 8192 && fstat(pfd, &st) == 0 && st.st_size == 0,
+            "F_PREALLOCATE allocates without extending logical EOF");
+
+      // Zero-length preallocate succeeds with 0 bytes allocated.
+      fs = {0, 3, 0, 0, -1};
+      check(bsd_fd::preallocate(pfd, &fs) == 0 && fs.bytesalloc == 0,
+            "F_PREALLOCATE length=0 succeeds with bytesalloc=0");
+
+      // F_PEOFPOSMODE requires offset == 0; unknown posmode, unknown flags, negative length -> EINVAL.
+      fs = {0, 3, 16, 4096, 0};
+      check(bsd_fd::preallocate(pfd, &fs) == darwin::EINVAL_, "F_PEOFPOSMODE non-zero offset -> EINVAL");
+      fs = {0, 0, 0, 4096, 0};
+      check(bsd_fd::preallocate(pfd, &fs) == darwin::EINVAL_, "invalid posmode -> EINVAL");
+      fs = {0x100u, 3, 0, 4096, 0};
+      check(bsd_fd::preallocate(pfd, &fs) == darwin::EINVAL_, "unknown fst_flags -> EINVAL");
+      fs = {0, 3, 0, -1, 0};
+      check(bsd_fd::preallocate(pfd, &fs) == darwin::EINVAL_, "negative fst_length -> EINVAL");
+      fs = {0, 4, 0, 4096, 0};
+      check(bsd_fd::preallocate(pfd, &fs) == darwin::EINVAL_, "F_VOLPOSMODE offset<=0 -> EINVAL");
+
+      // Read-only fd, directory, non-regular writable fd (pipe), and bad fd -> EBADF (Darwin parity).
+      fs = {0, 3, 0, 4096, 0};
+      check(bsd_fd::preallocate(rofd, &fs) == darwin::EBADF_, "F_PREALLOCATE on O_RDONLY -> EBADF");
+      check(bsd_fd::preallocate(fd, &fs) == darwin::EBADF_, "F_PREALLOCATE on directory -> EBADF");
+      int ppipe[2] = {-1, -1};
+      if (pipe(ppipe) == 0) {
+        check(bsd_fd::preallocate(ppipe[1], &fs) == darwin::EBADF_,
+              "F_PREALLOCATE on writable pipe -> EBADF");
+        close(ppipe[0]);
+        close(ppipe[1]);
+      }
+      check(bsd_fd::preallocate(-1, &fs) == darwin::EBADF_, "F_PREALLOCATE on bad fd -> EBADF");
+    }
+    if (rofd >= 0) close(rofd);
+    if (pfd >= 0) close(pfd);
+    unlink(ppath);
+  }
+
   // Clean up.
   close(fd);
   for (const char* name : names) {

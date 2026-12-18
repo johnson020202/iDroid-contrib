@@ -28,6 +28,7 @@
 
 #include "cred.h"
 #include "darwin.h"
+#include "decmpfs.h"
 #include "diskimage.h"
 #include "download.h"
 #include "loader.h"
@@ -955,6 +956,21 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
   }
   {
     AttrHold hold(st);
+    if ((flags.desired & d::UF_COMPRESSED_) && S_ISREG(st.st_mode)) {
+      bool ok_to_materialize = !cas;
+      if (cas) {
+        uint32_t cur_flags = 0;
+        if (d::read_guest_flags(file, -1, true, &cur_flags, nullptr) == 0 &&
+            cur_flags == flags.expected)
+          ok_to_materialize = true;
+      }
+      if (ok_to_materialize) {
+        bool materialized = false;
+        int me = decmpfs::materialize_on_compress(held, st, &materialized);
+        if (me) return Sys::fail(me);
+        if (materialized) flags.desired &= ~d::UF_COMPRESSED_;
+      }
+    }
     int e = cas ? d::compare_guest_flags(file, proc::cred().euid, st.st_uid,
                                          flags.expected, flags.desired, &flags.actual)
                 : d::set_guest_flags(file, -1, flags.desired);
@@ -984,7 +1000,10 @@ __attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[pa
 // Finish interrupted saves first while the original name is still visible
 // through /proc/self/fd, including when another process keeps the file open.
 Sys unlink_file(const char* name) {
-  if (!d::g_macos_ssv) return host(path::unlink_file(name));
+  if (!d::g_macos_ssv) {
+    decmpfs::cleanup_on_unlink(name);
+    return host(path::unlink_file(name));
+  }
   AttrHold order(name, name);
   int fd = open(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return Sys::fail(d::err(errno));
@@ -997,6 +1016,7 @@ Sys unlink_file(const char* name) {
   }
   close(fd);
   if (e) return Sys::fail(e);
+  decmpfs::cleanup_on_unlink(name);
   return host(path::unlink_file(name));
 }
 
@@ -2981,8 +3001,34 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_getxattr: case B_fgetxattr: {
       // (path|fd, name, value, size, position, options)
+      const char* dname = gstr(a[1]);
+      if (decmpfs::is_resource_fork(dname) || decmpfs::is_decmpfs_attr(dname)) {
+        const bool is_decmp = decmpfs::is_decmpfs_attr(dname);
+        int held;
+        if (n == B_fgetxattr) {
+          held = hold_file(static_cast<int>(a[0]));
+          if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
+        } else {
+          if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+          if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+          held = open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+          if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+        }
+        struct stat st{};
+        ssize_t r = 0;
+        if (fstat(held, &st) != 0) {
+          e = d::err(errno);
+        } else {
+          AttrHold hold(st);
+          e = decmpfs::get_attr(held, is_decmp, a[2] ? gp<void>(a[2]) : nullptr, a[3],
+                                static_cast<uint32_t>(a[4]), &r);
+        }
+        close(held);
+        *out = e ? Sys::fail(e) : Sys::ok(r);
+        return true;
+      }
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      if ((e = xattr_name(dname, nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       ssize_t r;
       if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       else {
@@ -2995,8 +3041,36 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_setxattr: case B_fsetxattr: {
+      const char* dname = gstr(a[1]);
+      if (decmpfs::is_resource_fork(dname) || decmpfs::is_decmpfs_attr(dname)) {
+        const bool is_decmp = decmpfs::is_decmpfs_attr(dname);
+        int held;
+        if (n == B_fsetxattr) {
+          int fd = static_cast<int>(a[0]);
+          if (d::is_read_only_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
+          held = hold_file(fd);
+          if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
+        } else {
+          if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+          if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+          if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+          held = open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+          if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+        }
+        struct stat st{};
+        if (fstat(held, &st) != 0) {
+          e = d::err(errno);
+        } else {
+          AttrHold hold(st);
+          e = decmpfs::set_attr(held, is_decmp, a[2] ? gp<void>(a[2]) : nullptr, a[3],
+                                static_cast<uint32_t>(a[4]), static_cast<int>(a[5]));
+        }
+        close(held);
+        *out = e ? Sys::fail(e) : Sys::ok();
+        return true;
+      }
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      if ((e = xattr_name(dname, nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -3018,8 +3092,35 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
+      const char* dname = gstr(a[1]);
+      if (decmpfs::is_resource_fork(dname) || decmpfs::is_decmpfs_attr(dname)) {
+        const bool is_decmp = decmpfs::is_decmpfs_attr(dname);
+        int held;
+        if (n == B_fremovexattr) {
+          int fd = static_cast<int>(a[0]);
+          if (d::is_read_only_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
+          held = hold_file(fd);
+          if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
+        } else {
+          if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
+          if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+          if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+          held = open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+          if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+        }
+        struct stat st{};
+        if (fstat(held, &st) != 0) {
+          e = d::err(errno);
+        } else {
+          AttrHold hold(st);
+          e = decmpfs::remove_attr(held, is_decmp);
+        }
+        close(held);
+        *out = e ? Sys::fail(e) : Sys::ok();
+        return true;
+      }
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      if ((e = xattr_name(dname, nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
       if (n == B_fremovexattr) {
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
@@ -3078,18 +3179,38 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         bytes = list(names, large.size());
       }
       if (bytes < 0) { *out = Sys::fail(d::err(errno)); return true; }
-      size_t used = 0;
+      std::vector<char> filtered;
+      filtered.reserve(static_cast<size_t>(bytes) + 64);
+      bool seen_rsrc = false, seen_decmp = false;
       for (char* cur = names; cur < names + bytes;) {
         size_t len = strlen(cur) + 1;
         // Match the clone path: omit host namespaces and private iDroid metadata.
         if (!strncmp(cur, "user.", 5) && strncmp(cur, "user.idroid.", 12)) {
-          memmove(names + used, cur + 5, len - 5);
-          used += len - 5;
+          const char* dnm = cur + 5;
+          if (decmpfs::is_resource_fork(dnm)) seen_rsrc = true;
+          if (decmpfs::is_decmpfs_attr(dnm)) seen_decmp = true;
+          filtered.insert(filtered.end(), dnm, dnm + (len - 5));
         }
         cur += len;
       }
+      int held = (n == B_flistxattr) ? hold_file(static_cast<int>(a[0]))
+                                     : open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+      if (held >= 0) {
+        bool has_rsrc = false, has_decmp = false;
+        decmpfs::list_attrs(held, static_cast<int>(a[3]), &has_rsrc, &has_decmp);
+        close(held);
+        if (has_rsrc && !seen_rsrc) {
+          static constexpr char kRsrc[] = "com.apple.ResourceFork";
+          filtered.insert(filtered.end(), kRsrc, kRsrc + sizeof kRsrc);
+        }
+        if (has_decmp && !seen_decmp) {
+          static constexpr char kDecmp[] = "com.apple.decmpfs";
+          filtered.insert(filtered.end(), kDecmp, kDecmp + sizeof kDecmp);
+        }
+      }
+      const size_t used = filtered.size();
       if (a[1] && a[2] && used > a[2]) *out = Sys::fail(d::ERANGE_);
-      else if (a[1] && a[2] && used && !copy_out(a[1], names, used)) *out = Sys::fail(d::EFAULT_);
+      else if (a[1] && a[2] && used && !copy_out(a[1], filtered.data(), used)) *out = Sys::fail(d::EFAULT_);
       else *out = Sys::ok(used);
       return true;
     }

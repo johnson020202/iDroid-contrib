@@ -32,4 +32,18 @@ bool listed_at(const uint8_t* block, size_t used, size_t* at, Listed* out);
 // path built from one names a folder other than the one the listing is of.
 bool listed_is_dot(const Listed& e);
 
+// Darwin sys/fcntl.h fstore_t for fcntl(F_PREALLOCATE = 42).
+struct Fstore {
+  uint32_t flags;
+  int32_t posmode;
+  int64_t offset;
+  int64_t length;
+  int64_t bytesalloc;
+};
+static_assert(sizeof(Fstore) == 32);
+
+// fcntl(F_PREALLOCATE): validates Darwin fstore_t and preallocates blocks via Linux
+// fallocate(FALLOC_FL_KEEP_SIZE) without changing logical EOF. Returns 0 or a Darwin errno.
+int preallocate(int fd, Fstore* store);
+
 }  // namespace idroid::bsd_fd

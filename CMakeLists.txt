@@ -19,6 +19,7 @@ add_executable(ikernel
   kernel/avc.cpp
   kernel/log.cpp
   kernel/darwin.cpp
+  kernel/decmpfs.cpp
   kernel/diskimage.cpp
   kernel/cred.cpp
   kernel/vm.cpp

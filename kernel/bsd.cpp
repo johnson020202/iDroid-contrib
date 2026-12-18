@@ -1427,6 +1427,16 @@ Sys do_fcntl(const uint64_t* a) {
       guest[len] = '\0';
       return copy_out(arg, guest, len + 1) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
+    case 42: {  // F_PREALLOCATE, fstore_t from Darwin sys/fcntl.h (used by BNNS Graph Compile)
+      bsd_fd::Fstore store{};
+      Hold guard(fd_slot(fd));
+      if (!copy_in(&store, arg, sizeof store)) return Sys::fail(d::EFAULT_);
+      if (is_log_file(fd)) return Sys::fail(d::EPERM_);
+      struct stat st{};
+      if (fstat(fd, &st) == 0 && fd_is_disk(fd, &st)) return Sys::fail(d::EINVAL_);
+      if (int e = bsd_fd::preallocate(fd, &store)) return Sys::fail(e);
+      return copy_out(arg, &store, sizeof store) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     case 99: {  // F_PUNCHHOLE, fpunchhole_t from Darwin sys/fcntl.h
       struct Range { uint32_t flags, reserved; int64_t offset, length; } range;
       Hold guard(fd_slot(fd));

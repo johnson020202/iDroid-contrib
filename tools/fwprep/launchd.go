@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v31\n"
+const launchdPruneVersion = "p1-2-v32\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -155,7 +155,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
-	"com.apple.sirittsd",
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -356,9 +355,13 @@ var accountServiceLabels = []string{
 //	com.apple.accessoryd: CoreAccessories uses its transport server even for virtual
 //	connections, such as an iAP2 GPS receiver. Keep the Mach services on demand without
 //	starting any of the hardware transports at boot.
+//	com.apple.sirittsd: Translate's spoken playback falls back from online Osprey TTS
+//	(which requires FairPlay Mescal attestation) to offline SiriTTS over com.apple.sirittsd.
+//	Starts strictly on demand (pruneLaunchdCache strips LaunchEvents/RunAtLoad/KeepAlive).
 var launchdReenabledLabels = append([]string{
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
 	"com.apple.gamepolicyd",
+	"com.apple.sirittsd",
 	"com.apple.accessoryd",
 	"com.apple.biomed",
 	"com.apple.searchd",
@@ -668,6 +671,7 @@ var watchDisabledLabels = []string{
 	"com.apple.rapportd",
 	"com.apple.healthlited",
 	"com.apple.locationd",
+	"com.apple.sirittsd",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -984,6 +988,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := seedAirPlayClock(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
+		}
+		if err := enableOnDeviceTranslate(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot configure Translate feature flags: %v\n", err)
 		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {

@@ -197,6 +197,8 @@ type regNode struct {
 }
 
 // Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
+// Firmware DeviceTree templates also ship some of these (e.g. chip-id, board-id,
+// unique-chip-id) as non-placeholder all-zero buffers, so those are filled as well.
 var fills = map[string][]byte{
 	"serial-number":           []byte("F2LXJ0NN0D27\x00"),
 	"mlb-serial-number":       []byte("C07D27000000000AB\x00"),
@@ -318,16 +320,39 @@ type ids struct{ next uint64 }
 
 func (i *ids) take() uint64 { i.next++; return i.next - 1 }
 
+func isAllZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func fillProp(name string, primary, fallback map[string][]byte) ([]byte, bool) {
+	if f, ok := primary[name]; ok {
+		return f, true
+	}
+	if f, ok := fallback[name]; ok {
+		return f, true
+	}
+	return nil, false
+}
+
 func dtToNodes(n *dtNode, id *ids) *regNode {
 	var props vDict
 	for _, p := range n.props {
 		if p.placeholder {
-			if f, ok := deviceFills[p.name]; ok {
-				props.set(p.name, vData(f))
-			} else if f, ok := fills[p.name]; ok {
+			if f, ok := fillProp(p.name, deviceFills, fills); ok {
 				props.set(p.name, vData(f))
 			}
 			continue
+		}
+		if len(p.value) > 0 && isAllZero(p.value) {
+			if f, ok := fillProp(p.name, deviceFills, fills); ok {
+				props.set(p.name, vData(f))
+				continue
+			}
 		}
 		props.set(p.name, vData(p.value))
 	}
@@ -1003,18 +1028,18 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "18\n"
+const registryVersion = "19\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
 // where an older fwprep installed them).
-const watchRegistryVersion = "3.5\n"
+const watchRegistryVersion = "3.6\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-10\n"
+const macRegistryVersion = "mac-11\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-9\n"
+const padRegistryVersion = "pad-10\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -1025,9 +1050,9 @@ func stampFor(dt *dtNode) string {
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
 	} else if cstr(m) == "HomeAccessory17,1" {
-		return "homeview-2\n"
+		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {
-		return "tv-1\n"
+		return "tv-2\n"
 	}
 	return registryVersion
 }
@@ -1081,8 +1106,8 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n", "15\n", "16\n", "17\n":
-		if err := migrateRegistry(dir); err != nil {
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n", "15\n", "16\n", "17\n", "18\n":
+		if err := migrateRegistry(root, dir); err != nil {
 			return true, err
 		}
 		clearMobileGestaltCache(root)

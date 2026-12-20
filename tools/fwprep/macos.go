@@ -114,6 +114,12 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 				}
 				continue
 			}
+			if len(p.value) > 0 && isAllZero(p.value) {
+				if f, ok := macFills[p.name]; ok {
+					props.set(p.name, vData(f))
+					continue
+				}
+			}
 			props.set(p.name, vData(p.value))
 		}
 		name := "device-tree"

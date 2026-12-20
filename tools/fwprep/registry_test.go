@@ -1185,13 +1185,13 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 	groupRel := filepath.Join("private", "var", "containers", "Shared", "SystemGroup",
 		"systemgroup.com.apple.mobilegestaltcache", "Library", "Caches", "com.apple.MobileGestalt.plist")
 
-	// Rebuild from retained DeviceTree for phone (17 -> 18) and iPad (pad-8 -> pad-9).
+	// Rebuild from retained DeviceTree for phone (18 -> 19) and iPad (pad-9 -> pad-10).
 	for _, tc := range []struct {
 		name, oldStamp, wantStamp string
 		tree                      []byte
 	}{
-		{"phone", "17\n", registryVersion, tinyTree()},
-		{"ipad", "pad-8\n", padRegistryVersion, padTree()},
+		{"phone", "18\n", registryVersion, tinyTree()},
+		{"ipad", "pad-9\n", padRegistryVersion, padTree()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1226,8 +1226,8 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 		})
 	}
 
-	// Legacy migration from 17\n without a retained DeviceTree clears both cache files.
-	t.Run("legacy-v17", func(t *testing.T) {
+	// Legacy migration from 18\n without a retained DeviceTree clears both cache files.
+	t.Run("legacy-v18", func(t *testing.T) {
 		root := t.TempDir()
 		dir := filepath.Join(root, registryDir)
 		dt, err := parseDT(tinyTree())
@@ -1237,7 +1237,7 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt, false)), "17\n"); err != nil {
+		if err := writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt, false)), "18\n"); err != nil {
 			t.Fatal(err)
 		}
 		mobileCache := filepath.Join(root, mobileRel)
@@ -1246,7 +1246,7 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 		writeFile(groupCache, []byte("stale-group"))
 
 		if made, err := refreshRegistry(root, ""); err != nil || !made {
-			t.Fatalf("migrate from 17: made=%v, err=%v", made, err)
+			t.Fatalf("migrate from 18: made=%v, err=%v", made, err)
 		}
 		if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != registryVersion {
 			t.Fatalf("stamp = %q (%v), want %q", b, err, registryVersion)
@@ -1287,4 +1287,242 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 		assertExists(mobileCache)
 		assertExists(linkGroup)
 	})
+}
+
+func TestFillZeroDeviceTreeProperties(t *testing.T) {
+	var encodeDT func(n *dtNode) []byte
+	encodeDT = func(n *dtNode) []byte {
+		var b []byte
+		b = append(b, u32(uint32(len(n.props)))...)
+		b = append(b, u32(uint32(len(n.children)))...)
+		for _, p := range n.props {
+			name := make([]byte, 32)
+			copy(name, p.name)
+			b = append(b, name...)
+			length := uint32(len(p.value))
+			if p.placeholder {
+				length |= 0x80000000
+			}
+			b = append(b, u32(length)...)
+			b = append(b, p.value...)
+			for len(b)%4 != 0 {
+				b = append(b, 0)
+			}
+		}
+		for _, c := range n.children {
+			b = append(b, encodeDT(c)...)
+		}
+		return b
+	}
+
+	makeTree := func(model string, chipID []byte) *dtNode {
+		return &dtNode{
+			props: []dtProp{
+				{name: "name", value: []byte("device-tree\x00")},
+				{name: "model", value: []byte(model + "\x00")},
+			},
+			children: []*dtNode{{
+				props: []dtProp{
+					{name: "name", value: []byte("chosen\x00")},
+					{name: "chip-id", value: chipID},
+					{name: "board-id", value: make([]byte, 4)},
+					{name: "unique-chip-id", value: make([]byte, 8)},
+					{name: "dram-vendor-id", value: make([]byte, 4)},
+					{name: "region-info", value: []byte{}},
+				},
+			}},
+		}
+	}
+
+	findValNode := func(root value, target string) (vDict, bool) {
+		var walk func(value) (vDict, bool)
+		walk = func(cur value) (vDict, bool) {
+			n, kids, ok := registryNodes(cur)
+			if !ok {
+				return nil, false
+			}
+			if nm, _ := n.get("name"); nm == vStr(target) {
+				props, _ := n.get("props")
+				d, ok := props.(vDict)
+				return d, ok
+			}
+			for _, k := range kids {
+				if d, ok := walk(k); ok {
+					return d, true
+				}
+			}
+			return nil, false
+		}
+		return walk(root)
+	}
+
+	assertBytes := func(t *testing.T, props vDict, key string, want []byte) {
+		t.Helper()
+		v, idx := props.get(key)
+		if idx < 0 {
+			t.Fatalf("missing %s", key)
+		}
+		got, ok := v.(vData)
+		if !ok || !bytes.Equal([]byte(got), want) {
+			t.Fatalf("%s = %x (ok=%v), want %x", key, got, ok, want)
+		}
+	}
+
+	for _, tc := range []struct {
+		model     string
+		mac       bool
+		oldStamp  string
+		wantStamp string
+		wantChip  []byte
+		wantBoard []byte
+		useECID   bool
+	}{
+		{"iPhone14,7", false, "18\n", registryVersion, u32(0x8110), u32(0x0E), true},
+		{"iPad14,1", false, "pad-9\n", padRegistryVersion, u32(0x8110), u32(0x04), true},
+		{"Watch7,1", false, "3.5\n", watchRegistryVersion, u32(0x8310), u32(0x08), false},
+		{"MacBookAir10,1", true, "mac-7\n", macRegistryVersion, u32(0x8103), u32(0x22), true},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, registryDir)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var devID *deviceIdentity
+			if tc.useECID {
+				var err error
+				devID, err = ensureDeviceIdentity(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Direct build fills all-zero non-placeholder fields and keeps unrelated/empty ones.
+			dt := makeTree(tc.model, make([]byte, 4))
+			var reg *regNode
+			if tc.mac {
+				reg = buildMacRegistryWithIdentity(dt, devID)
+			} else {
+				reg = buildRegistryWithIdentity(dt, false, devID)
+			}
+			chosen := findRegNode(reg, "chosen")
+			if chosen == nil {
+				t.Fatal("missing chosen")
+			}
+			assertBytes(t, chosen.props, "chip-id", tc.wantChip)
+			assertBytes(t, chosen.props, "board-id", tc.wantBoard)
+			wantECID := fills["unique-chip-id"]
+			if tc.useECID {
+				wantECID = u64(devID.ECID)
+			}
+			assertBytes(t, chosen.props, "unique-chip-id", wantECID)
+			assertBytes(t, chosen.props, "dram-vendor-id", make([]byte, 4))
+			assertBytes(t, chosen.props, "region-info", []byte{})
+
+			// Non-zero non-placeholder values must never be overwritten.
+			customDT := makeTree(tc.model, u32(0x9999))
+			var customReg *regNode
+			if tc.mac {
+				customReg = buildMacRegistryWithIdentity(customDT, devID)
+			} else {
+				customReg = buildRegistryWithIdentity(customDT, false, devID)
+			}
+			assertBytes(t, findRegNode(customReg, "chosen").props, "chip-id", u32(0x9999))
+
+			// Refresh from previous stamp with retained DeviceTree rebuilds and fills.
+			if err := os.WriteFile(filepath.Join(dir, registryTree), encodeDT(dt), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Seed an old-stamp valid registry with genuinely zeroed identity properties.
+			chosen.props.set("chip-id", vData(make([]byte, 4)))
+			chosen.props.set("board-id", vData(make([]byte, 4)))
+			chosen.props.set("unique-chip-id", vData(make([]byte, 8)))
+			assertBytes(t, chosen.props, "chip-id", make([]byte, 4))
+			assertBytes(t, chosen.props, "board-id", make([]byte, 4))
+			assertBytes(t, chosen.props, "unique-chip-id", make([]byte, 8))
+			if err := writeRegistryAndStamp(dir, nodeValue(reg), tc.oldStamp); err != nil {
+				t.Fatal(err)
+			}
+			if made, err := refreshRegistry(root, ""); err != nil || !made {
+				t.Fatalf("refresh from %q: made=%v err=%v", tc.oldStamp, made, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != tc.wantStamp {
+				t.Fatalf("stamp = %q (%v), want %q", b, err, tc.wantStamp)
+			}
+			rebuilt, err := readRegistry(filepath.Join(dir, registryFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc, ok := findValNode(rebuilt, "chosen")
+			if !ok {
+				t.Fatal("rebuilt registry missing chosen")
+			}
+			assertBytes(t, rc, "chip-id", tc.wantChip)
+			assertBytes(t, rc, "board-id", tc.wantBoard)
+			assertBytes(t, rc, "unique-chip-id", wantECID)
+			if made, err := refreshRegistry(root, ""); err != nil || made {
+				t.Fatalf("second refresh: made=%v err=%v (want no-op)", made, err)
+			}
+		})
+	}
+
+	// Legacy phone roots stamped "17\n" or "18\n" without a retained DeviceTree migrate in place.
+	for _, tc := range []struct{ name, oldStamp string }{
+		{"legacy-v17-without-devicetree", "17\n"},
+		{"legacy-v18-without-devicetree", "18\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldStamp := tc.oldStamp
+			root := t.TempDir()
+			dir := filepath.Join(root, registryDir)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			devID, err := ensureDeviceIdentity(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dt, err := parseDT(tinyTree())
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy := buildRegistry(dt, false)
+			legacy.children[1].children = append(legacy.children[1].children, &regNode{
+				name:   "chosen",
+				class:  "IOService",
+				chain:  base,
+				planes: 2,
+				id:     maxRegistryID(nodeValue(legacy)) + 1,
+				props: vDict{
+					{"chip-id", vData(make([]byte, 4))},
+					{"board-id", vData(make([]byte, 4))},
+					{"unique-chip-id", vData(make([]byte, 8))},
+					{"dram-vendor-id", vData(make([]byte, 4))},
+					{"region-info", vData([]byte("LL/A\x00"))},
+				},
+			})
+			if err := writeRegistryAndStamp(dir, nodeValue(legacy), oldStamp); err != nil {
+				t.Fatal(err)
+			}
+			if made, err := refreshRegistry(root, ""); err != nil || !made {
+				t.Fatalf("migrate %q: made=%v err=%v", oldStamp, made, err)
+			}
+			migrated, err := readRegistry(filepath.Join(dir, registryFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mc, ok := findValNode(migrated, "chosen")
+			if !ok {
+				t.Fatal("migrated registry missing chosen")
+			}
+			assertBytes(t, mc, "chip-id", u32(0x8110))
+			assertBytes(t, mc, "board-id", u32(0x0E))
+			assertBytes(t, mc, "unique-chip-id", u64(devID.ECID))
+			assertBytes(t, mc, "dram-vendor-id", make([]byte, 4))
+			assertBytes(t, mc, "region-info", []byte("LL/A\x00"))
+			if made, err := refreshRegistry(root, ""); err != nil || made {
+				t.Fatalf("second refresh after %q migration: made=%v err=%v", oldStamp, made, err)
+			}
+		})
+	}
 }

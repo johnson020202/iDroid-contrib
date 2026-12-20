@@ -572,7 +572,11 @@ static void test_randomized_oracle() {
   std::deque<uint32_t> port_msgs[kPorts];
 
   for (int s = 0; s < kSets; ++s) sets[s] = ipc::port_allocate(3);
-  for (int p = 0; p < kPorts; ++p) ports[p] = ipc::port_allocate(1);
+  for (int p = 0; p < kPorts; ++p) {
+    ports[p] = ipc::port_allocate(1);
+    int32_t ql = 1024;
+    ipc::port_set_attributes(ports[p], 1 /*MACH_PORT_LIMITS_INFO*/, &ql, 1);
+  }
 
   uint64_t rng = 0x9e3779b97f4a7c15ull;
   auto next_u32 = [&]() -> uint32_t {
@@ -687,7 +691,9 @@ static void test_randomized_oracle() {
       port_sets[p].clear();
       port_msgs[p].clear();
       ports[p] = ipc::port_allocate(1);
-      if (!ports[p]) oracle_ok = false;
+      int32_t ql = 1024;
+      if (!ports[p] || ipc::port_set_attributes(ports[p], 1 /*MACH_PORT_LIMITS_INFO*/, &ql, 1) != 0)
+        oracle_ok = false;
     } else {
       // Destroy and recreate a port set while members are queued.
       int s = static_cast<int>(next_u32() % kSets);

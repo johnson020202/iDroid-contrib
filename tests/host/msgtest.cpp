@@ -907,6 +907,47 @@ static void qlimit_and_send_timeout() {
     return ipc::mach_msg(ctx, b);
   };
 
+  // Newly allocated ports default to MACH_PORT_QLIMIT_DEFAULT (5), so read-modify-write
+  // callers (e.g. FigRemoteQueue raising qlimit by 10) succeed below MACH_PORT_QLIMIT_MAX (1024).
+  {
+    uint32_t def = ipc::port_allocate(1);
+    check(def != 0, "default qlimit: allocate port");
+    int32_t dlim[1] = {-1};
+    uint32_t dcnt = 1;
+    check(ipc::port_get_attributes(def, 1 /*MACH_PORT_LIMITS_INFO*/, reinterpret_cast<uint64_t>(dlim),
+                                   reinterpret_cast<uint64_t>(&dcnt)) == 0 &&
+              dcnt == 1 && dlim[0] == 5,
+          "default qlimit: port_get_attributes(LIMITS_INFO) reports 5");
+    int32_t dstat[10] = {};
+    uint32_t dscnt = 10;
+    check(ipc::port_get_attributes(def, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(dstat),
+                                   reinterpret_cast<uint64_t>(&dscnt)) == 0 &&
+              dscnt == 10 && dstat[3] == 5,
+          "default qlimit: port_get_attributes(RECEIVE_STATUS) reports 5");
+    int32_t raised = dlim[0] + 10;
+    check(ipc::port_set_attributes(def, 1 /*MACH_PORT_LIMITS_INFO*/, &raised, 1) == 0,
+          "default qlimit: raising default qlimit by 10 succeeds");
+    dcnt = 1;
+    check(ipc::port_get_attributes(def, 1 /*MACH_PORT_LIMITS_INFO*/, reinterpret_cast<uint64_t>(dlim),
+                                   reinterpret_cast<uint64_t>(&dcnt)) == 0 &&
+              dcnt == 1 && dlim[0] == 15,
+          "default qlimit: port_get_attributes reflects raised qlimit=15");
+    ipc::port_destruct(def, 0, 0);
+
+    uint32_t def2 = ipc::port_allocate(1);
+    check(def2 != 0 && ipc::port_insert_right(def2, def2, 20 /*MAKE_SEND*/) == 0,
+          "default qlimit: allocate port with send right");
+    bool five_ok = true;
+    for (int i = 0; i < 5; ++i)
+      five_ok &= send_once_or_send(def2, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS;
+    check(five_ok, "default qlimit: 5 non-blocking sends succeed");
+    check(send_once_or_send(def2, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_SEND_TIMED_OUT,
+          "default qlimit: 6th non-blocking send returns MACH_SEND_TIMED_OUT");
+    for (int i = 0; i < 5; ++i)
+      check(recv_one(def2) == ipc::MACH_MSG_SUCCESS, "default qlimit: drain queued message");
+    ipc::port_destroy(ipc::current_task(), def2);
+  }
+
   // Invalid MPO_QLIMIT (> 1024) fails before allocating any name or port.
   {
     PortOptions bad{};

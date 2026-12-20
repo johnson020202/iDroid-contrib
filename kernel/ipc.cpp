@@ -39,8 +39,8 @@ enum : uint8_t {  // right types carried by messages (as the receiver sees them)
 };
 
 constexpr uint32_t kDead = UINT32_MAX;
-constexpr uint32_t kDefaultQlimit = 1024;
-constexpr uint32_t kMaxQlimit = 1024;
+constexpr uint32_t kDefaultQlimit = 5;     // MACH_PORT_QLIMIT_DEFAULT (MACH_PORT_QLIMIT_BASIC)
+constexpr uint32_t kMaxQlimit = 1024;      // MACH_PORT_QLIMIT_MAX (MACH_PORT_QLIMIT_LARGE)
 
 struct Desc {
   uint8_t type;      // 0 port, 1 OOL, 2 OOL ports, 3 OOL volatile, 4 guarded port

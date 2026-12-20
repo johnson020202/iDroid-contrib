@@ -222,6 +222,31 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			}
 			presets[p] = map[string]any{"DeviceFormat": f, "MinFrameRate": 15, "MaxFrameRate": 30}
 		}
+		// ARKit world tracking selects a 4:3 MultiCam-capable back-camera format
+		// (1920x1440 or 1440x1080 at 30 fps) from AVCaptureDeviceFormats.
+		if name == "Back Camera" {
+			for _, size := range [][2]int{{1920, 1440}, {1440, 1080}} {
+				w, h := size[0], size[1]
+				if lens.Width < w || lens.Height < h {
+					continue
+				}
+				key := fmt.Sprintf("%dx%d", w, h)
+				if existing, ok := formats[key].(map[string]any); ok {
+					existing["MultiCamSupported"] = true
+				} else {
+					formats[key] = map[string]any{
+						"Width":                w,
+						"Height":               h,
+						"CaptureStreamFormat":  format,
+						"MaxFrameRateOverride": 30,
+						"MultiCamSupported":    true,
+					}
+				}
+			}
+		}
+		if _, ok := device["visionDataDeliverySupported"]; ok {
+			device["visionDataDeliverySupported"] = false
+		}
 		device["stillImageNoiseReductionAndFusionScheme"] = 0
 		device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": presets, "AVCaptureDeviceFormats": formats,
 			"FigCaptureStreamFormats": map[string]any{format: map[string]any{"SensorWidth": lens.Width, "SensorHeight": lens.Height, "MaxFrameRate": 30}}}
@@ -268,7 +293,7 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			"ReactionEffectsSupported", "StudioLightingSupported",
 			"smartCameraSupported", "softISPSupported",
 			"livePhotoVitalityScoringSupported", "objectDetectionSupported",
-			"faceTrackingSupported",
+			"faceTrackingSupported", "visionDataDeliverySupported",
 		} {
 			if _, ok := common[k]; ok {
 				common[k] = false

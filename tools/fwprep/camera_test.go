@@ -335,3 +335,133 @@ func TestCameraResolutionPresets(t *testing.T) {
 		}
 	}
 }
+
+func TestCameraBackARKitFormats(t *testing.T) {
+	makeProfile := func(backExtra map[string]any, common map[string]any) []byte {
+		back := map[string]any{
+			"uniqueName": "Back Camera",
+			"MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{
+					"Common": map[string]any{},
+					"Photo":  map[string]any{},
+					"High":   map[string]any{},
+				},
+			},
+		}
+		for k, v := range backExtra {
+			back[k] = v
+		}
+		front := map[string]any{
+			"uniqueName": "Front Camera",
+			"MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{
+					"Common": map[string]any{},
+					"Photo":  map[string]any{},
+					"High":   map[string]any{},
+				},
+			},
+		}
+		doc := map[string]any{"AVCaptureDevices": []any{back, front}}
+		if common != nil {
+			doc["AVCaptureDeviceCommonSettings"] = common
+		}
+		b, err := plist.Marshal(doc, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	decode := func(b []byte) (map[string]map[string]any, map[string]any) {
+		var got map[string]any
+		if _, err := plist.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		byName := map[string]map[string]any{}
+		for _, entry := range got["AVCaptureDevices"].([]any) {
+			d := entry.(map[string]any)
+			byName[d["uniqueName"].(string)] = d
+		}
+		common, _ := got["AVCaptureDeviceCommonSettings"].(map[string]any)
+		return byName, common
+	}
+	checkARKitFmt := func(t *testing.T, formats map[string]any, key string, wantW, wantH uint64, wantStream string) {
+		t.Helper()
+		f, ok := formats[key].(map[string]any)
+		if !ok {
+			t.Fatalf("missing format %s in %v", key, formats)
+		}
+		if f["Width"] != wantW || f["Height"] != wantH || f["CaptureStreamFormat"] != wantStream ||
+			f["MaxFrameRateOverride"] != uint64(30) || f["MultiCamSupported"] != true {
+			t.Fatalf("format %s = %#v, want %dx%d@30 stream=%s MultiCamSupported=true", key, f, wantW, wantH, wantStream)
+		}
+	}
+
+	// Case 1: Back 4096x3072 with visionDataDeliverySupported=true, Front 3264x2448, common visionDataDeliverySupported=true.
+	out, err := configureCameraProfile(
+		makeProfile(map[string]any{"visionDataDeliverySupported": true}, map[string]any{"visionDataDeliverySupported": true}),
+		map[string]cameraLens{"Back Camera": {Width: 4096, Height: 3072}, "Front Camera": {Width: 3264, Height: 2448}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs, common := decode(out)
+	if devs["Back Camera"]["visionDataDeliverySupported"] != false {
+		t.Fatalf("Back visionDataDeliverySupported = %#v, want false", devs["Back Camera"]["visionDataDeliverySupported"])
+	}
+	if common["visionDataDeliverySupported"] != false {
+		t.Fatalf("common visionDataDeliverySupported = %#v, want false", common["visionDataDeliverySupported"])
+	}
+	backFmts := devs["Back Camera"]["MultiStream"].(map[string]any)["AVCaptureDeviceFormats"].(map[string]any)
+	checkARKitFmt(t, backFmts, "1920x1440", 1920, 1440, "4096x3072")
+	checkARKitFmt(t, backFmts, "1440x1080", 1440, 1080, "4096x3072")
+	frontFmts := devs["Front Camera"]["MultiStream"].(map[string]any)["AVCaptureDeviceFormats"].(map[string]any)
+	for _, k := range []string{"1920x1440", "1440x1080"} {
+		if _, exists := frontFmts[k]; exists {
+			t.Fatalf("Front Camera unexpectedly got ARKit format %s: %#v", k, frontFmts[k])
+		}
+	}
+
+	// Case 2: Back 1920x1440 preserves existing native entry and marks MultiCamSupported=true.
+	out, err = configureCameraProfile(
+		makeProfile(nil, nil),
+		map[string]cameraLens{"Back Camera": {Width: 1920, Height: 1440}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs, _ = decode(out)
+	backFmts = devs["Back Camera"]["MultiStream"].(map[string]any)["AVCaptureDeviceFormats"].(map[string]any)
+	checkARKitFmt(t, backFmts, "1920x1440", 1920, 1440, "1920x1440")
+	checkARKitFmt(t, backFmts, "1440x1080", 1440, 1080, "1920x1440")
+
+	// Case 3: Back 1600x1200 adds only 1440x1080.
+	out, err = configureCameraProfile(
+		makeProfile(nil, nil),
+		map[string]cameraLens{"Back Camera": {Width: 1600, Height: 1200}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs, _ = decode(out)
+	backFmts = devs["Back Camera"]["MultiStream"].(map[string]any)["AVCaptureDeviceFormats"].(map[string]any)
+	checkARKitFmt(t, backFmts, "1440x1080", 1440, 1080, "1600x1200")
+	if _, exists := backFmts["1920x1440"]; exists {
+		t.Fatalf("1600x1200 unexpectedly got 1920x1440: %#v", backFmts["1920x1440"])
+	}
+
+	// Case 4: Back 640x480 adds neither.
+	out, err = configureCameraProfile(
+		makeProfile(nil, nil),
+		map[string]cameraLens{"Back Camera": {Width: 640, Height: 480}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs, _ = decode(out)
+	backFmts = devs["Back Camera"]["MultiStream"].(map[string]any)["AVCaptureDeviceFormats"].(map[string]any)
+	for _, k := range []string{"1920x1440", "1440x1080"} {
+		if _, exists := backFmts[k]; exists {
+			t.Fatalf("640x480 unexpectedly got %s: %#v", k, backFmts[k])
+		}
+	}
+}

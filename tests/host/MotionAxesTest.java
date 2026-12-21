@@ -743,6 +743,18 @@ public final class MotionAxesTest {
         handoff.onAttitude(510_000_000L, 510_000_000L, tilted, G);
         check(overlapDropped && emitted[0] == 1 && handoff.lastAttitudeNs() == 510_000_000L,
               "seedLastAttitudeNs drops overlapping samples and accepts newer ones");
+
+        // Early rate change before the first attitude preserves pending identity filtering.
+        emitted[0] = 0; lastW[0] = Float.NaN;
+        MotionAxes.MotionPacer earlyPrev = new MotionAxes.MotionPacer(16_667, null, cb, true);
+        boolean pendingBefore = earlyPrev.lastAttitudeNs() == -1L && earlyPrev.isDroppingInitialIdentity();
+        MotionAxes.MotionPacer earlyNext = new MotionAxes.MotionPacer(200_000, null, cb,
+                earlyPrev.isDroppingInitialIdentity());
+        earlyNext.onAttitude(100_000_000L, 100_000_000L, idPos, G);
+        boolean earlyDroppedId = emitted[0] == 0 && !earlyNext.isDroppingInitialIdentity();
+        earlyNext.onAttitude(300_000_000L, 300_000_000L, tilted, G);
+        check(pendingBefore && earlyDroppedId && emitted[0] == 1 && near(lastW[0], 0.65f),
+              "early rate change before first attitude preserves pending identity filter");
     }
 
     public static void main(String[] args) {

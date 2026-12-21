@@ -316,7 +316,9 @@ final class MotionSensors implements SensorEventListener {
     private final Sensor rotation, rate, userAcceleration;
     private DeviceMotion motion;
 
-    // A new registration starts with empty caches, even on a reconnect at the same rate.
+    // Cold starts and reconnects start with empty caches; non-zero rate changes inherit the
+    // previous instance's cached rate, acceleration, last attitude timestamp, and any pending
+    // cold-start identity filter.
     private final class DeviceMotion implements SensorEventListener {
         private final int us, rateLatency, accelerationLatency;
         private final boolean coldStart;
@@ -349,7 +351,7 @@ final class MotionSensors implements SensorEventListener {
                 System.arraycopy(prev.lastAcceleration, 0, lastAcceleration, 0, 3);
                 accelerationTime = prev.accelerationTime;
                 seedAttitudeNs = prev.pacer != null ? prev.pacer.lastAttitudeNs() : -1L;
-                coldStart = false;
+                coldStart = prev.pacer == null || prev.pacer.isDroppingInitialIdentity();
             } else {
                 seedAttitudeNs = -1L;
                 coldStart = true;

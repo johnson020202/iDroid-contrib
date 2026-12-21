@@ -312,6 +312,10 @@ final class MotionAxes {
             return lastAttitudeNs;
         }
 
+        boolean isDroppingInitialIdentity() {
+            return dropInitialIdentity;
+        }
+
         void seedLastAttitudeNs(long ns) {
             if (ns >= 0 && ns > lastAttitudeNs) lastAttitudeNs = ns;
         }

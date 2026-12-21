@@ -62,3 +62,4 @@ bundle-retain-command-buffer-handlers-via-_Block_cop.patch
 Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
 test-model-single-sample-2D-render-attachments-in-th.patch
 Fix-XR10-IOSurface-alpha-across-texture-lifetimes.patch
+rt-YCBCR8_420_2P_sRGB-520-over-a-surface-s-two-plane.patch

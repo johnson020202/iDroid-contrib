@@ -1,0 +1,713 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhaoluhang1989 <zhaoluhang1989@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:32:59 +0800
+Subject: [PATCH] Hold YCBCR8_420_2P_sRGB (520) as its two planes with sRGB
+ decode
+
+Add YCBCR8_420_2P_sRGB (520) to metal2vulkan's plane_formats so two-plane
+4:2:0 sRGB IOSurfaces are backed by [R8Unorm, RG8Unorm] rather than
+failing creation. Track the sRGB read mode with a new HANDLE_SRGB shape
+bit (bit 23) in lower/texture/planes.rs and document it in
+docs/RESOURCE-ID.md.
+
+In converted_codes, match Metal's measured quantized sRGB decode
+(bind::ycbcr_convert::SRGB_KNOTS linear knot interpolation with
+nearest-even rounding on the 1/8192 grid) using a cached Private
+[u32; 257] packed knot table on ModuleBuilder instead of continuous
+srgb_decode_texel, and add a bit-for-bit SPIR-V interpreter regression
+test against bind::ycbcr_convert::ycbcr_read across all 6 (range, matrix)
+pairs (including full-range BT.601 Y=31, Cb=Cr=128 -> 113/8192). Apply
+srgb_decode_texel in the sampled and bordered conversion paths, add
+resource_words.tsv vectors for format 520, and bump SEMANTICS_VERSION
+from 2492 to 2493.
+
+Upstream-Status: Pending
+Signed-off-by: zhaoluhang1989 <zhaoluhang1989@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/bind/ycbcr_convert.rs |   3 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../metal2vulkan/src/lower/texture/planes.rs  | 398 ++++++++++++++++--
+ .../metal2vulkan/src/metal/format/planes.rs   |   7 +-
+ .../metal2vulkan/src/spirv/builder/module.rs  |  45 ++
+ crates/metal2vulkan/tests/resource_words.tsv  |   6 +
+ docs/RESOURCE-ID.md                           |  12 +-
+ 7 files changed, 436 insertions(+), 37 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index 1dd23be12aa69e0a4e70e9e61671f54555961957..c569b53c65ff512baa6f500bae2ced3d839c9185 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -218,8 +218,7 @@ fn luma_term(range: YCbCrRange, bits: u32, y: u32) -> i32 {
+ 
+ /// The sRGB curve's knots on the grid of `1 / 8192` (the module docs): `K[j]`, the step nearest
+ /// `8192 · srgb(16 j / 8192)`, for `j` from 0 to 512 (`the_srgb_knots_are_the_curves`).
+-#[cfg(test)]
+-const SRGB_KNOTS: [u16; 513] = [
++pub(crate) const SRGB_KNOTS: [u16; 513] = [
+     0, 1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21, 22, 24, 25, 26, 27, 29, 30, 31,
+     33, 34, 36, 37, 39, 41, 42, 44, 46, 47, 49, 51, 53, 55, 57, 59, 61, 63, 65, 68, 70, 72, 74, 77,
+     79, 82, 84, 87, 89, 92, 95, 97, 100, 103, 106, 109, 112, 115, 118, 121, 124, 127, 130, 133,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index cd8c41f8cba9e28af01d1d733035bf066e7a611c..e0bb7a2865ab8b8a3980aeb8e236e78fdf473479 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2492;
++pub const SEMANTICS_VERSION: u32 = 2493;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index 9b23747c3bed8296dbd84ce5aa501bdb284d7f0e..873f6f277171834c86e46534945f42f9a29e6869 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -140,6 +140,10 @@ pub(crate) const HANDLE_COLUMNS_WHOLE: u32 = 1 << (HANDLE_WORD_SHIFT + 5);
+ /// the word's bit 6.
+ pub(crate) const HANDLE_CODES: u32 = 1 << (HANDLE_WORD_SHIFT + 6);
+ 
++/// A shape bit: a converted texture decodes its texels through the sRGB transfer (`*_sRGB`). The
++/// place of the word's bit 7.
++pub(crate) const HANDLE_SRGB: u32 = 1 << (HANDLE_WORD_SHIFT + 7);
++
+ /// The marks of an `RGB10A8_2P_XR10` texture's handle: [`HANDLE_PLANES`] with the extended-range
+ /// mark, which `extended_unorm::handle_marks` sets where the function maps extended-range codes;
+ /// the handle keeps its word's bits 0-12. Its reader tests these two bits alone.
+@@ -147,12 +151,12 @@ pub(crate) const ALPHA_MARKS: u32 = HANDLE_PLANES | super::extended_unorm::HANDL
+ 
+ /// The shape bits, which with [`HANDLE_KIND`] tell the formats held as their planes apart.
+ pub(crate) const HANDLE_SHAPE: u32 =
+-    HANDLE_EIGHT | HANDLE_ROWS_WHOLE | HANDLE_COLUMNS_WHOLE | HANDLE_CODES;
++    HANDLE_EIGHT | HANDLE_ROWS_WHOLE | HANDLE_COLUMNS_WHOLE | HANDLE_CODES | HANDLE_SRGB;
+ 
+ const _: () = assert!(
+     HANDLE_SHAPE & (HANDLE_WORD << HANDLE_WORD_SHIFT) == HANDLE_SHAPE
+         && HANDLE_SHAPE & (HANDLE_KIND | HANDLE_FULL_RANGE | 0b11 << HANDLE_MATRIX_SHIFT) == 0
+-        && HANDLE_SHAPE.count_ones() == 4
++        && HANDLE_SHAPE.count_ones() == 5
+ );
+ 
+ const _: () = assert!(
+@@ -375,6 +379,11 @@ fn reads_codes(f: &YCbCrFormat) -> bool {
+     f.reads == YCbCrReads::Codes
+ }
+ 
++/// Whether a two-plane format decodes its converted texels through the sRGB transfer (`*_sRGB`).
++fn reads_srgb(f: &YCbCrFormat) -> bool {
++    f.reads == YCbCrReads::Srgb
++}
++
+ /// The formats held as their planes (`metal::format::plane_formats`), each with its layout.
+ fn held_formats() -> impl Iterator<Item = (PixelFormat, YCbCrFormat)> {
+     PixelFormat::ALL.iter().filter_map(|&pf| {
+@@ -384,7 +393,8 @@ fn held_formats() -> impl Iterator<Item = (PixelFormat, YCbCrFormat)> {
+ }
+ 
+ /// The shape bits of a handle whose texture is of format `f`, held as its planes
+-/// ([`HANDLE_EIGHT`], [`HANDLE_ROWS_WHOLE`], [`HANDLE_COLUMNS_WHOLE`], [`HANDLE_CODES`]).
++/// ([`HANDLE_EIGHT`], [`HANDLE_ROWS_WHOLE`], [`HANDLE_COLUMNS_WHOLE`], [`HANDLE_CODES`],
++/// [`HANDLE_SRGB`]).
+ pub(crate) fn shape_bits(f: &YCbCrFormat) -> u32 {
+     let [columns, rows] = f.subsampling.halved();
+     let mut bits = 0;
+@@ -400,6 +410,9 @@ pub(crate) fn shape_bits(f: &YCbCrFormat) -> u32 {
+     if reads_codes(f) {
+         bits |= HANDLE_CODES;
+     }
++    if reads_srgb(f) {
++        bits |= HANDLE_SRGB;
++    }
+     bits
+ }
+ 
+@@ -770,20 +783,102 @@ fn converted_codes(
+     let added = fb.binary(BinOp::IAdd, l, chroma)?;
+     let subtracted = fb.binary(BinOp::ISub, l, chroma)?;
+     let t = fb.vector_shuffle(added, subtracted, &[0, 4, 2])?;
+-    let half = lanes(fb, i, &[2048; 3])?;
+-    let t = fb.binary(BinOp::IAdd, t, half)?;
+-    let twelve = lanes(fb, i, &[12; 3])?;
+-    let v = fb.binary(BinOp::ShiftRightArithmetic, t, twelve)?;
+-    let lo = lanes(fb, i, &[0; 3])?;
+-    let v = fb.glsl(GlslOp::SClamp, &[v, lo, half])?;
+-    let v = fb.convert(ConvOp::ConvertSToF, v, fv3)?;
+-    let step = lanes(fb, f, &[u64::from((1.0f32 / 2048.0).to_bits()); 3])?;
+-    let v = fb.binary(BinOp::FMul, v, step)?;
++    let srgb = held.flag(fb, reads_srgb, |f| !reads_codes(f))?;
+     let one = lanes(fb, f, &[u64::from(1.0f32.to_bits())])?;
+-    let red = fb.composite_extract(v, &[0])?;
+-    let green = fb.composite_extract(v, &[1])?;
+-    let blue = fb.composite_extract(v, &[2])?;
+-    fb.composite_construct(fv4, &[red, green, blue, one])
++    let lo = lanes(fb, i, &[0; 3])?;
++    let emit_linear = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
++        let half = lanes(fb, i, &[2048; 3])?;
++        let ts = fb.binary(BinOp::IAdd, t, half)?;
++        let twelve = lanes(fb, i, &[12; 3])?;
++        let v = fb.binary(BinOp::ShiftRightArithmetic, ts, twelve)?;
++        let v = fb.glsl(GlslOp::SClamp, &[v, lo, half])?;
++        let v = fb.convert(ConvOp::ConvertSToF, v, fv3)?;
++        let step = lanes(fb, f, &[u64::from((1.0f32 / 2048.0).to_bits()); 3])?;
++        let v = fb.binary(BinOp::FMul, v, step)?;
++        let red = fb.composite_extract(v, &[0])?;
++        let green = fb.composite_extract(v, &[1])?;
++        let blue = fb.composite_extract(v, &[2])?;
++        fb.composite_construct(fv4, &[red, green, blue, one])
++    };
++    let emit_srgb = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
++        // Match Metal's measured knot interpolation and nearest-even rounding on the 1/8192 grid
++        // (`bind::ycbcr_convert::srgb_step`).
++        let half = lanes(fb, i, &[512; 3])?;
++        let ts = fb.binary(BinOp::IAdd, t, half)?;
++        let ten = lanes(fb, i, &[10; 3])?;
++        let q = fb.binary(BinOp::ShiftRightArithmetic, ts, ten)?;
++        let top = lanes(fb, i, &[8192; 3])?;
++        let q = fb.glsl(GlslOp::SClamp, &[q, lo, top])?;
++        let u = u32_ty(fb)?;
++        let uv3 = fb.module().ty(SType::Vector { elem: u, len: 3 })?;
++        let qu = fb.convert(ConvOp::Bitcast, q, uv3)?;
++        let table = fb.module().srgb_knots_global()?;
++        let table_base = fb.module().global_value(table)?;
++        let k1 = ku(fb, 1)?;
++        let k4 = ku(fb, 4)?;
++        let k7 = ku(fb, 7)?;
++        let k511 = ku(fb, 511)?;
++        let kmask = ku(fb, 0xffff)?;
++        let load_knot = |fb: &mut FunctionBuilder<'_>, idx: SValue| -> BResult<SValue> {
++            let word_idx = fb.binary(BinOp::ShiftRightLogical, idx, k1)?;
++            let ptr = fb.access_chain(table_base, &[word_idx])?;
++            let word = fb.load(ptr, MemAccess::default())?;
++            let odd = fb.binary(BinOp::BitwiseAnd, idx, k1)?;
++            let shift = fb.binary(BinOp::ShiftLeftLogical, odd, k4)?;
++            let shifted = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
++            fb.binary(BinOp::BitwiseAnd, shifted, kmask)
++        };
++        let mut steps = [one; 3];
++        for (c, out_step) in steps.iter_mut().enumerate() {
++            let qc = fb.composite_extract(qu, &[c as u32])?;
++            let qi = fb.binary(BinOp::ShiftRightLogical, qc, k4)?;
++            let idx = fb.glsl(GlslOp::UMin, &[qi, k511])?;
++            let base_q = fb.binary(BinOp::ShiftLeftLogical, idx, k4)?;
++            let frac = fb.binary(BinOp::ISub, qc, base_q)?;
++            let a = load_knot(fb, idx)?;
++            let idx_next = fb.binary(BinOp::IAdd, idx, k1)?;
++            let b = load_knot(fb, idx_next)?;
++            let diff = fb.binary(BinOp::ISub, b, a)?;
++            let scaled_a = fb.binary(BinOp::ShiftLeftLogical, a, k4)?;
++            let prod = fb.binary(BinOp::IMul, diff, frac)?;
++            let n = fb.binary(BinOp::IAdd, scaled_a, prod)?;
++            let n_q = fb.binary(BinOp::ShiftRightLogical, n, k4)?;
++            let odd_q = fb.binary(BinOp::BitwiseAnd, n_q, k1)?;
++            let rounded = fb.binary(BinOp::IAdd, n, k7)?;
++            let rounded = fb.binary(BinOp::IAdd, rounded, odd_q)?;
++            *out_step = fb.binary(BinOp::ShiftRightLogical, rounded, k4)?;
++        }
++        let sv = fb.composite_construct(uv3, &steps)?;
++        let sv = fb.convert(ConvOp::ConvertUToF, sv, fv3)?;
++        let step = lanes(fb, f, &[u64::from((1.0f32 / 8192.0).to_bits()); 3])?;
++        let v = fb.binary(BinOp::FMul, sv, step)?;
++        let red = fb.composite_extract(v, &[0])?;
++        let green = fb.composite_extract(v, &[1])?;
++        let blue = fb.composite_extract(v, &[2])?;
++        fb.composite_construct(fv4, &[red, green, blue, one])
++    };
++    match srgb {
++        Flag::Known(true) => emit_srgb(fb),
++        Flag::Known(false) => emit_linear(fb),
++        Flag::Read(c) => {
++            use crate::spirv::builder::constructs::ArmEnd;
++            use crate::spirv::error::{BuildError, Dangling};
++            let merged = fb
++                .if_(
++                    &mut (),
++                    c,
++                    Box::new(|fb, _| Ok(ArmEnd::FallThrough(vec![emit_srgb(fb)?]))),
++                    Some(Box::new(|fb, _| {
++                        Ok(ArmEnd::FallThrough(vec![emit_linear(fb)?]))
++                    })),
++                )?
++                .0;
++            let [v] = merged[..] else {
++                return Err(BuildError::Dangling(Dangling::Value(SValue::new(u32::MAX))));
++            };
++            Ok(v)
++        }
++    }
+ }
+ 
+ /// Metal's texel (a `vec4` of `f32`) of a format that reads its codes (`RGB*_2P`), of luma code
+@@ -867,7 +962,15 @@ fn converted_values(
+     let red = fb.composite_extract(v, &[0])?;
+     let green = fb.composite_extract(v, &[1])?;
+     let blue = fb.composite_extract(v, &[2])?;
+-    fb.composite_construct(fv4, &[red, green, blue, one])
++    let texel = fb.composite_construct(fv4, &[red, green, blue, one])?;
++    let srgb = held.flag(fb, reads_srgb, |f| !reads_codes(f))?;
++    either(
++        fb,
++        srgb,
++        4,
++        |fb| crate::lower::arith::pack::srgb_decode_texel(fb, texel, [true, true, true, false]),
++        |_| Ok(texel),
++    )
+ }
+ 
+ /// The conversion of [`converted_values`] before its clamp (a `vec3` of `f32`): each channel's
+@@ -1004,12 +1107,37 @@ fn converted_bordered(
+     let v = fb.glsl(GlslOp::FClamp, &[sum, lo, top])?;
+     let step = lanes(fb, f, &[u64::from((1.0f32 / 2048.0).to_bits()); 3])?;
+     let v = fb.binary(BinOp::FMul, v, step)?;
++    let srgb = held.flag(fb, reads_srgb, |f| !reads_codes(f))?;
+     let share = splat(fb, share, 3)?;
+-    let v = fb.binary(BinOp::FAdd, v, share)?;
+-    let red = fb.composite_extract(v, &[0])?;
+-    let green = fb.composite_extract(v, &[1])?;
+-    let blue = fb.composite_extract(v, &[2])?;
+-    fb.composite_construct(fv4, &[red, green, blue, one])
++    let emit_v = |fb: &mut FunctionBuilder<'_>, in_bounds: SValue| -> BResult<SValue> {
++        let v = fb.binary(BinOp::FAdd, in_bounds, share)?;
++        let red = fb.composite_extract(v, &[0])?;
++        let green = fb.composite_extract(v, &[1])?;
++        let blue = fb.composite_extract(v, &[2])?;
++        fb.composite_construct(fv4, &[red, green, blue, one])
++    };
++    either(
++        fb,
++        srgb,
++        4,
++        |fb| {
++            let least = lanes(fb, f, &[u64::from(f32::MIN_POSITIVE.to_bits())])?;
++            let denom = fb.glsl(GlslOp::FMax, &[w, least])?;
++            let denom3 = splat(fb, denom, 3)?;
++            let u = fb.binary(BinOp::FDiv, v, denom3)?;
++            let r = fb.composite_extract(u, &[0])?;
++            let g = fb.composite_extract(u, &[1])?;
++            let b = fb.composite_extract(u, &[2])?;
++            let u4 = fb.composite_construct(fv4, &[r, g, b, one])?;
++            let dec =
++                crate::lower::arith::pack::srgb_decode_texel(fb, u4, [true, true, true, false])?;
++            let dec3 = fb.vector_shuffle(dec, dec, &[0, 1, 2])?;
++            let w3 = splat(fb, w, 3)?;
++            let scaled = fb.binary(BinOp::FMul, dec3, w3)?;
++            emit_v(fb, scaled)
++        },
++        |fb| emit_v(fb, v),
++    )
+ }
+ 
+ /// How an axis of a texture held as its planes addresses a texel past its edge, by the format's
+@@ -1700,9 +1828,10 @@ mod tests {
+ 
+     /// The two-plane formats whose handles carry shape bits: those held as their planes and those
+     /// the next to be held, by raw value.
+-    const SHAPED: [(PixelFormat, u32); 5] = [
++    const SHAPED: [(PixelFormat, u32); 6] = [
+         (PixelFormat::YCBCR104202P, 0),
+         (PixelFormat::YCBCR84202P, 1 << 19),
++        (PixelFormat::YCBCR84202PSRGB, 1 << 19 | 1 << 23),
+         (PixelFormat::RGB84202P, 1 << 19 | 1 << 22),
+         (
+             PixelFormat::RGB84442P,
+@@ -1712,9 +1841,9 @@ mod tests {
+     ];
+ 
+     /// The shape bits of each format are the ruled ones: bit 19 for byte codes, 20 for chroma rows
+-    /// not halved, 21 for chroma columns not halved, 22 for codes read unconverted; and the
+-    /// documented vectors (`docs/RESOURCE-ID.md`) are each format's handle of element 5 over a
+-    /// full-range BT.601 surface.
++    /// not halved, 21 for chroma columns not halved, 22 for codes read unconverted, 23 for sRGB;
++    /// and the documented vectors (`docs/RESOURCE-ID.md`) are each format's handle of element 5
++    /// over a full-range BT.601 surface.
+     #[test]
+     fn each_two_plane_format_s_handle_carries_its_shape() {
+         for (pf, bits) in SHAPED {
+@@ -1727,6 +1856,7 @@ mod tests {
+         };
+         assert_eq!(vector(PixelFormat::YCBCR104202P), 0x3001_0005);
+         assert_eq!(vector(PixelFormat::YCBCR84202P), 0x3009_0005);
++        assert_eq!(vector(PixelFormat::YCBCR84202PSRGB), 0x3089_0005);
+         assert_eq!(vector(PixelFormat::RGB84202P), 0x3049_0005);
+         assert_eq!(vector(PixelFormat::RGB84442P), 0x3079_0005);
+         assert_eq!(vector(PixelFormat::YCBCR84442P), 0x3039_0005);
+@@ -1842,11 +1972,12 @@ mod tests {
+             M::Repeat,
+             M::MirrorRepeat,
+         ];
+-        let rows: [(PixelFormat, &[M], &[M]); 5] = [
++        let rows: [(PixelFormat, &[M], &[M]); 6] = [
+             (PixelFormat::RGB84202P, &MODES, &[]),
+             (PixelFormat::RGB84442P, &BORDER, &[]),
+             (PixelFormat::YCBCR84442P, &[], &BORDER),
+             (PixelFormat::YCBCR84202P, non_border, &BORDER),
++            (PixelFormat::YCBCR84202PSRGB, non_border, &BORDER),
+             (PixelFormat::YCBCR104202P, non_border, &BORDER),
+         ];
+         let mut b = ModuleBuilder::new();
+@@ -1881,4 +2012,217 @@ mod tests {
+             }
+         }
+     }
++
++    /// `converted_codes` matches `bind::ycbcr_convert::ycbcr_read` bit-for-bit for both
++    /// `YCBCR8_420_2P_sRGB` (520, quantized knot interpolation with nearest-even rounding on the
++    /// `1/8192` grid) and `YCBCR8_420_2P` (500, `1/2048` grid) across all 6 `(range, matrix)`
++    /// combinations, including the full-range BT.601 `(Y=31, Cb=128, Cr=128) -> 113/8192` case.
++    #[test]
++    fn converted_codes_matches_ycbcr_convert_reference_bit_for_bit() {
++        use super::{converted_codes, ku, Flag, Held};
++        use crate::bind::ycbcr_convert::{ycbcr_read, YCbCrCodes, YCbCrMatrix, YCbCrRange};
++        use crate::metal::format::ycbcr_format;
++        use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
++        use crate::spirv::builder::ModuleBuilder;
++        use crate::spirv::interp::{run, Buffer, Config, Resources};
++        use crate::spirv::ir::{
++            natural_layout, BinOp, ExecMode, ExecModel, LayoutRule, MemAccess, StorageClass,
++            Type as SType,
++        };
++
++        let make_buffer = |b: &mut ModuleBuilder, index: u32| {
++            let u32_ = b
++                .ty(SType::Int {
++                    width: 32,
++                    signed: false,
++                })
++                .expect("u32");
++            let rta = b
++                .ty(SType::RuntimeArray {
++                    elem: u32_,
++                    stride: Some(4),
++                })
++                .expect("rta");
++            let layout = natural_layout(b.types(), LayoutRule::Std430, true, &[rta]).expect("layout");
++            let block = b
++                .ty(SType::Struct {
++                    members: [rta].into(),
++                    layout: Some(layout),
++                })
++                .expect("block");
++            let slot = ResourceSlot {
++                stage: Stage::Kernel,
++                kind: ResourceKind::Buffer,
++                index,
++            };
++            b.resource(slot, StorageClass::StorageBuffer, block)
++                .expect("resource")
++        };
++
++        let mut b = ModuleBuilder::new();
++        let inp = make_buffer(&mut b, 0);
++        let out = make_buffer(&mut b, 1);
++        let void = b.ty(SType::Void).expect("void");
++        let mut fb = b.function(void).expect("function");
++        let load_arg = |fb: &mut crate::spirv::builder::FunctionBuilder<'_>, idx: u32| {
++            let base = fb.module().global_value(inp).expect("inp");
++            let z = ku(fb, 0).expect("0");
++            let i = ku(fb, idx).expect("idx");
++            let p = fb.access_chain(base, &[z, i]).expect("ac");
++            fb.load(p, MemAccess::default()).expect("load")
++        };
++        let y = load_arg(&mut fb, 0);
++        let cb = load_arg(&mut fb, 1);
++        let cr = load_arg(&mut fb, 2);
++        let range_full = load_arg(&mut fb, 3);
++        let matrix = load_arg(&mut fb, 4);
++        let is_srgb = load_arg(&mut fb, 5);
++        let zero = ku(&mut fb, 0).expect("0");
++        let full = fb.binary(BinOp::INotEqual, range_full, zero).expect("full");
++        let srgb_b = fb.binary(BinOp::INotEqual, is_srgb, zero).expect("srgb");
++        let f_500 = ycbcr_format(PixelFormat::YCBCR84202P).expect("500");
++        let f_520 = ycbcr_format(PixelFormat::YCBCR84202PSRGB).expect("520");
++        let not_srgb = fb.binary(BinOp::IEqual, is_srgb, zero).expect("not_srgb");
++        let held = Held {
++            test: fb.binary(BinOp::LogicalOr, srgb_b, not_srgb).expect("test"),
++            full,
++            matrix,
++            formats: vec![(f_500, not_srgb), (f_520, srgb_b)],
++            alpha: fb.binary(BinOp::INotEqual, zero, zero).expect("false"),
++        };
++        let rgba = converted_codes(&mut fb, &held, Flag::Known(true), [y, cb, cr])
++            .expect("converted_codes");
++        let u32_ = fb
++            .module()
++            .ty(SType::Int {
++                width: 32,
++                signed: false,
++            })
++            .expect("u32");
++        let out_base = fb.module().global_value(out).expect("out");
++        for lane in 0u32..4 {
++            let v = fb.composite_extract(rgba, &[lane]).expect("extract");
++            let bits = fb
++                .convert(crate::spirv::ir::ConvOp::Bitcast, v, u32_)
++                .expect("bitcast");
++            let idx = ku(&mut fb, lane).expect("lane");
++            let p = fb.access_chain(out_base, &[zero, idx]).expect("out ac");
++            fb.store(p, bits, MemAccess::default()).expect("store");
++        }
++        fb.ret(None).expect("ret");
++        let entry = fb.finish().expect("finish");
++        b.entry(
++            ExecModel::GLCompute,
++            entry,
++            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++        )
++        .expect("entry");
++        let module = b.finalize().expect("finalize");
++        let profile = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
++        let mut meter = crate::pipeline::testing::meter();
++        crate::spirv::verify::verify(&module, &profile, &mut meter).expect("verify");
++
++        let eval = |y: u8, cb: u8, cr: u8, range: YCbCrRange, matrix: YCbCrMatrix, srgb: bool| {
++            let m_code = match matrix {
++                YCbCrMatrix::Bt601 => 0u32,
++                YCbCrMatrix::Bt709 => 1,
++                YCbCrMatrix::Bt2020 => 2,
++            };
++            let args = [
++                u32::from(y),
++                u32::from(cb),
++                u32::from(cr),
++                u32::from(range == YCbCrRange::Full),
++                m_code,
++                u32::from(srgb),
++            ];
++            let res = Resources {
++                buffers: vec![
++                    Buffer {
++                        slot: Some(ResourceSlot {
++                            stage: Stage::Kernel,
++                            kind: ResourceKind::Buffer,
++                            index: 0,
++                        }),
++                        address: None,
++                        bytes: args.iter().flat_map(|w| w.to_le_bytes()).collect(),
++                    },
++                    Buffer {
++                        slot: Some(ResourceSlot {
++                            stage: Stage::Kernel,
++                            kind: ResourceKind::Buffer,
++                            index: 1,
++                        }),
++                        address: None,
++                        bytes: vec![0u8; 16],
++                    },
++                ],
++                push: Vec::new(),
++                spec: Default::default(),
++            };
++            let outcome = run(&module, &Config::default(), res).expect("interp");
++            let bytes = &outcome.buffers[1];
++            [0usize, 4, 8, 12]
++                .map(|o| u32::from_le_bytes(bytes[o..o + 4].try_into().expect("word")))
++        };
++
++        let codes_500 = YCbCrCodes::of(f_500).expect("codes 500");
++        let codes_520 = YCbCrCodes::of(f_520).expect("codes 520");
++
++        // Exact case flagged in review: full-range BT.601 Y=31, Cb=Cr=128 -> 113/8192 (8-bit 4, not 3).
++        let edge = eval(31, 128, 128, YCbCrRange::Full, YCbCrMatrix::Bt601, true);
++        let want_113 = (113.0f32 / 8192.0).to_bits();
++        assert_eq!(edge, [want_113, want_113, want_113, 1.0f32.to_bits()]);
++        assert_eq!((f32::from_bits(edge[0]) * 255.0).round() as u32, 4);
++
++        let ranges = [YCbCrRange::Video, YCbCrRange::Full];
++        let matrices = [YCbCrMatrix::Bt601, YCbCrMatrix::Bt709, YCbCrMatrix::Bt2020];
++        for range in ranges {
++            for matrix in matrices {
++                for y in 0u8..=255 {
++                    let got = eval(y, 128, 128, range, matrix, true);
++                    let want = ycbcr_read(codes_520, (range, matrix), [y.into(), 128, 128]);
++                    let want_bits = [
++                        (f32::from(want[0]) / 8192.0).to_bits(),
++                        (f32::from(want[1]) / 8192.0).to_bits(),
++                        (f32::from(want[2]) / 8192.0).to_bits(),
++                        1.0f32.to_bits(),
++                    ];
++                    assert_eq!(got, want_bits, "520 neutral {range:?} {matrix:?} y={y}");
++                }
++                for y in [0u8, 16, 31, 128, 235, 255] {
++                    for cb in [0u8, 64, 128, 192, 255] {
++                        for cr in [0u8, 64, 128, 192, 255] {
++                            let got_srgb = eval(y, cb, cr, range, matrix, true);
++                            let want_srgb =
++                                ycbcr_read(codes_520, (range, matrix), [y, cb, cr].map(u16::from));
++                            let want_srgb_bits = [
++                                (f32::from(want_srgb[0]) / 8192.0).to_bits(),
++                                (f32::from(want_srgb[1]) / 8192.0).to_bits(),
++                                (f32::from(want_srgb[2]) / 8192.0).to_bits(),
++                                1.0f32.to_bits(),
++                            ];
++                            assert_eq!(
++                                got_srgb, want_srgb_bits,
++                                "520 {range:?} {matrix:?} ({y},{cb},{cr})"
++                            );
++                            let got_lin = eval(y, cb, cr, range, matrix, false);
++                            let want_lin =
++                                ycbcr_read(codes_500, (range, matrix), [y, cb, cr].map(u16::from));
++                            let want_lin_bits = [
++                                (f32::from(want_lin[0]) / 2048.0).to_bits(),
++                                (f32::from(want_lin[1]) / 2048.0).to_bits(),
++                                (f32::from(want_lin[2]) / 2048.0).to_bits(),
++                                1.0f32.to_bits(),
++                            ];
++                            assert_eq!(
++                                got_lin, want_lin_bits,
++                                "500 {range:?} {matrix:?} ({y},{cb},{cr})"
++                            );
++                        }
++                    }
++                }
++            }
++        }
++    }
+ }
+diff --git a/crates/metal2vulkan/src/metal/format/planes.rs b/crates/metal2vulkan/src/metal/format/planes.rs
+index c83bbc96a4d62837a06314a8a000194754672a5b..6e3cab59dec5b645f0d47327017fa7b6ac457dbb 100644
+--- a/crates/metal2vulkan/src/metal/format/planes.rs
++++ b/crates/metal2vulkan/src/metal/format/planes.rs
+@@ -43,7 +43,7 @@ pub enum YCbCrMatrix {
+ /// x 2 luma texels of a 4:2:0 format and for each luma texel of a 4:4:4 one
+ /// (`ChromaSubsampling::halved`): `R16Unorm` and `RG16Unorm` for `YCBCR10_420_2P`, whose codes are
+ /// the high 10 bits of 16-bit words, and `R8Unorm` and `RG8Unorm`, a byte a code, for
+-/// `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P` and `YCBCR8_444_2P`. `None` for every other
++/// `YCBCR8_420_2P`, `YCBCR8_420_2P_sRGB`, `RGB8_420_2P`, `RGB8_444_2P` and `YCBCR8_444_2P`. `None` for every other
+ /// format.
+ pub fn plane_formats(pf: PixelFormat) -> Option<[PixelFormat; 2]> {
+     let f = ycbcr_format(pf)?;
+@@ -56,7 +56,10 @@ pub fn plane_formats(pf: PixelFormat) -> Option<[PixelFormat; 2]> {
+             false,
+             ChromaSubsampling::Chroma420 | ChromaSubsampling::Chroma444,
+             YCbCrReads::Codes | YCbCrReads::Converted,
+-        ) => Some([PixelFormat::R8Unorm, PixelFormat::RG8Unorm]),
++        )
++        | (8, false, ChromaSubsampling::Chroma420, YCbCrReads::Srgb) => {
++            Some([PixelFormat::R8Unorm, PixelFormat::RG8Unorm])
++        }
+         _ => None,
+     }
+ }
+diff --git a/crates/metal2vulkan/src/spirv/builder/module.rs b/crates/metal2vulkan/src/spirv/builder/module.rs
+index 3c0c47ba09d441970b2619b61f940f776055ab17..d1bfc4407d485a30faa20910dcf06ee0ee5d0c15 100644
+--- a/crates/metal2vulkan/src/spirv/builder/module.rs
++++ b/crates/metal2vulkan/src/spirv/builder/module.rs
+@@ -162,6 +162,8 @@ pub struct ModuleBuilder {
+     /// Whether the module computes `half` under the 16-bit float controls
+     /// ([`ModuleBuilder::half_controls`]).
+     half_controls: bool,
++    /// Cached `Private` `[u32; 257]` table holding packed [`crate::bind::ycbcr_convert::SRGB_KNOTS`].
++    srgb_knots_global: Option<GlobalId>,
+ }
+ 
+ /// How the lowering rounds an `f32` to `half` (`lower::arith::narrow`): the device's own
+@@ -624,6 +626,49 @@ impl ModuleBuilder {
+         }
+     }
+ 
++    /// Cached `Private` array holding Metal's 513 measured sRGB decode knots
++    /// (`bind::ycbcr_convert::SRGB_KNOTS`), packed two 16-bit entries per `u32` word
++    /// (even index in bits 0-15, odd index in bits 16-31).
++    pub fn srgb_knots_global(&mut self) -> BResult<GlobalId> {
++        if let Some(g) = self.srgb_knots_global {
++            return Ok(g);
++        }
++        let knots = &crate::bind::ycbcr_convert::SRGB_KNOTS;
++        let len = knots.len().div_ceil(2);
++        let u32_ty = self.ty(Type::Int {
++            width: 32,
++            signed: false,
++        })?;
++        let count = self.constant(Constant::Scalar {
++            ty: u32_ty,
++            bits: ConstBits(len as u64),
++        })?;
++        let arr_ty = self.ty(Type::Array {
++            elem: u32_ty,
++            len: count,
++            stride: None,
++        })?;
++        let mut parts = Vec::with_capacity(len);
++        for chunk in knots.chunks(2) {
++            let (lo, hi) = match *chunk {
++                [lo, hi] => (u32::from(lo), u32::from(hi)),
++                [lo] => (u32::from(lo), 0),
++                _ => continue,
++            };
++            parts.push(self.constant(Constant::Scalar {
++                ty: u32_ty,
++                bits: ConstBits(u64::from(lo | (hi << 16))),
++            })?);
++        }
++        let init = self.constant(Constant::Composite {
++            ty: arr_ty,
++            parts: parts.into(),
++        })?;
++        let g = self.plain_global(StorageClass::Private, arr_ty, Some(init))?;
++        self.srgb_knots_global = Some(g);
++        Ok(g)
++    }
++
+     /// Add push field `f` of type `ty` at byte `offset` of the push block. `select` fixes the
+     /// placement; fields arrive in increasing, non-overlapping offset order, so the member index is
+     /// the call order. Fails once the block is sealed by [`ModuleBuilder::push_global`].
+diff --git a/crates/metal2vulkan/tests/resource_words.tsv b/crates/metal2vulkan/tests/resource_words.tsv
+index aff83fcbdde247b889a97d5f18e8b385d1ded48d..ccee0e4e1728d0a164209e044ff271e947bb2d0d 100644
+--- a/crates/metal2vulkan/tests/resource_words.tsv
++++ b/crates/metal2vulkan/tests/resource_words.tsv
+@@ -1301,6 +1301,12 @@ ycbcr	505	2	3	4	5	0	2	0x01f99f24
+ ycbcr	505	2	3	4	5	1	0	0x01f93f24
+ ycbcr	505	2	3	4	5	1	1	0x01f97f24
+ ycbcr	505	2	3	4	5	1	2	0x01f9bf24
++ycbcr	520	2	3	4	5	0	0	0x02081f24
++ycbcr	520	2	3	4	5	0	1	0x02085f24
++ycbcr	520	2	3	4	5	0	2	0x02089f24
++ycbcr	520	2	3	4	5	1	0	0x02083f24
++ycbcr	520	2	3	4	5	1	1	0x02087f24
++ycbcr	520	2	3	4	5	1	2	0x0208bf24
+ ycbcr	540	2	3	4	5	0	0	0x021c1f24
+ ycbcr	540	2	3	4	5	0	1	0x021c5f24
+ ycbcr	540	2	3	4	5	0	2	0x021c9f24
+diff --git a/docs/RESOURCE-ID.md b/docs/RESOURCE-ID.md
+index 70129830c1d6b87f022f92fef38e034b0e13911f..eb064b0079a6efe7604f16ac708b720aef8dc122 100644
+--- a/docs/RESOURCE-ID.md
++++ b/docs/RESOURCE-ID.md
+@@ -154,7 +154,7 @@ red, green or blue reads 0 and a missing alpha reads 1; `A8Unorm`'s alpha is the
+ format held rotated (`ARGB8Unorm`) reads red from the color's green, green from its blue, blue from
+ its alpha and alpha from its red; a depth or stencil format reads as red, green and blue, alpha 1.
+ Bits 13-15 are 0 for every format but a two-plane YCbCr one held as its planes
+-(`metal::format::plane_formats`: `YCBCR10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`,
++(`metal::format::plane_formats`: `YCBCR10_420_2P`, `YCBCR8_420_2P`, `YCBCR8_420_2P_sRGB`, `RGB8_420_2P`, `RGB8_444_2P`,
+ `YCBCR8_444_2P`), whose format code scopes them:
+ `TextureWord::of_ycbcr(pixelFormat, swizzle, range, matrix)` takes the surface's range and matrix
+ beside the descriptor, as Metal makes such a texture only over a surface, and
+@@ -172,23 +172,25 @@ function's lookup is flagged, the word's out-of-bounds alpha in bit 31. Where th
+ lowered for the textures that need it, the load replaces the word's bits with marks its readers
+ test. The marks are the translator's own, formed in the shader from the word; no ID carries them.
+ 
+-| Texture | Bits 28-30 | Bits 16-22 |
++| Texture | Bits 28-30 | Bits 16-23 |
+ |---|---|---|
+ | 4:2:2 (`LoweringInputs::chroma_handles`) | 29 | 16: `BGRG422`; the rest 0 |
+ | `RGB10A8_2P_XR10` | 29 and 30 | the word's bits 0-12 in bits 16-28 |
+-| two-plane, held as its planes (`LoweringInputs::two_plane_handles`) | 28 and 29 | 16: full range; 17-18: the matrix as the word's bits 14-15; 19-22: the shape |
++| two-plane, held as its planes (`LoweringInputs::two_plane_handles`) | 28 and 29 | 16: full range; 17-18: the matrix as the word's bits 14-15; 19-23: the shape |
+ 
+ The shape bits of a two-plane format: 19, its codes are bytes (else the high 10 bits of 16-bit
+ words); 20, its chroma plane holds a pair for each luma row (4:2:2, 4:4:4); 21, for each luma
+-column (4:4:4); 22, its texels read the codes themselves (`RGB*_2P`), not converted. A 4:2:2 or
++column (4:4:4); 22, its texels read the codes themselves (`RGB*_2P`), not converted; 23, its
++converted texels decode through the sRGB curve (`*_sRGB`). A 4:2:2 or
+ two-plane reader tests bits 28-30 together, never bit 28 alone, which an `RGB10A8_2P_XR10` handle
+-may carry; a two-plane reader tests its format's shape bits with them (mask `0x7078_0000`), and an
++may carry; a two-plane reader tests its format's shape bits with them (mask `0x70f8_0000`), and an
+ `RGB10A8_2P_XR10` reader bits 29 and 30. The handle of element 5 over a full-range BT.601 surface:
+ 
+ | Format | Handle |
+ |---|---|
+ | `YCBCR10_420_2P` (505) | `0x3001_0005` |
+ | `YCBCR8_420_2P` (500) | `0x3009_0005` |
++| `YCBCR8_420_2P_sRGB` (520) | `0x3089_0005` |
+ | `RGB8_420_2P` (540) | `0x3049_0005` |
+ | `RGB8_444_2P` (542) | `0x3079_0005` |
+ | `YCBCR8_444_2P` (503) | `0x3039_0005` |

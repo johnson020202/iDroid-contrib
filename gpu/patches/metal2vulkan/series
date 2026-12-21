@@ -116,3 +116,4 @@ Runtime-disable-optimal-color-AFBC-on-PanVK.patch
 Pull-scaled-vertex-attributes-missing-fixed-function.patch
 Runtime-avoid-multisample-tile-reads-on-PowerVR-buil.patch
 Runtime-keep-XR10-surface-alpha-in-views-and-feedbac.patch
+Hold-YCBCR8_420_2P_sRGB-520-as-its-two-planes-with-s.patch

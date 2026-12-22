@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v37\n"
+const launchdPruneVersion = "p1-2-v38\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -168,7 +168,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
-	"com.apple.sirittsd",
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -312,6 +311,8 @@ var accountServiceLabels = []string{
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
 //	com.apple.corespeechd: keep the speech service available to dictation clients (#2861).
+//	com.apple.sirittsd: keep SiriTTSService available to Speak Selection, Maps guidance,
+//	and Siri speech synthesis clients (#3461).
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 //	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
@@ -398,6 +399,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
 	"com.apple.corespeechd",
+	"com.apple.sirittsd",
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",

@@ -83,12 +83,28 @@ int main(void) {
   errno = 0;
   assert(bsd(BSD_auditon, 32, (long)ro, sizeof ainfo) == -1 && errno == EFAULT);
 
+  // Keep byte-prefix copy semantics on 44-byte buffer (verified on arm64 macOS XNU:
+  // getaudit_addr(rw, 44) returns 0 and writes the low 4 bytes of flags at offset 40).
+  uint8_t ainfo44[44] = {0};
+  assert(bsd(BSD_getaudit_addr, (long)ainfo44, sizeof ainfo44, 0) == 0);
+
   uint8_t counts[16] = {0};
   assert(bsd(BSD_thread_selfcounts, 1, (long)counts, sizeof counts) == 0);
+  void* big_rw = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  assert(big_rw != MAP_FAILED);
+  assert(bsd(BSD_thread_selfcounts, 1, (long)big_rw, 16384) == 0);
+  assert(munmap(big_rw, 16384) == 0);
   errno = 0;
   assert(bsd(BSD_thread_selfcounts, 1, (long)bad, sizeof counts) == -1 && errno == EFAULT);
   errno = 0;
   assert(bsd(BSD_thread_selfcounts, 1, (long)ro, sizeof counts) == -1 && errno == EFAULT);
+
+  // os_fault_with_payload (B_os_fault_with_payload = 529 in kernel/gen/trap_names.inc):
+  // real arm64 macOS XNU returns 0 without failing when the reason string is unreadable.
+  #pragma clang diagnostic push
+  #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  assert(syscall(529, 0, 0, 0, 0, bad, 0) == 0);
+  #pragma clang diagnostic pop
 
   assert(munmap(bad, page) == 0);
   assert(munmap(ro, page) == 0);

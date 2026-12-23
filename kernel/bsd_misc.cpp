@@ -871,11 +871,11 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_thread_selfcounts:
-      if (a[2] > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       if (a[2] && (!a[1] || !zero_guest(a[1], a[2]))) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_os_fault_with_payload: {
+      // Real arm64 macOS XNU returns 0 without failing when the reason string is unreadable.
       char reason[256] = {};
       if (a[4]) {
         for (size_t i = 0; i + 1 < sizeof reason; ++i) {

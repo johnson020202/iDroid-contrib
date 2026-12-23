@@ -230,6 +230,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
+		{name: "version 19 without stylus pressure limit", stamp: "19\n", hasBattery: true},
 		{name: "version 7 without gamepad keys", stamp: "7\n", hasBattery: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,6 +251,12 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			for _, service := range platform.children {
 				if service.name == "mouse" || (service.name == "gamepad" && tc.stamp != "7\n") {
 					continue
+				}
+				if service.name == "stylus" {
+					if tc.stamp != "19\n" {
+						continue
+					}
+					service.props = slices.DeleteFunc(service.props, func(e kv) bool { return e.k == "AccurateMaxDigitizerPressureValue" })
 				}
 				if service.name == "gamepad" {
 					service.props.set("Keyboard", vDict{})
@@ -310,6 +317,12 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 				class, _ := node.get("class")
 				name, _ := node.get("name")
 				motion[name]++
+				if name == vStr("stylus") {
+					props, _ := node.get("props")
+					if max, _ := props.(vDict).get("AccurateMaxDigitizerPressureValue"); max != vNum(500) {
+						t.Errorf("stylus maximum pressure = %v, want 500", max)
+					}
+				}
 				if name == vStr("gamepad") {
 					props, _ := node.get("props")
 					keys, _ := props.(vDict).get("Keyboard")
@@ -341,7 +354,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "compassmotion", "compassmotionaccessory", "orientation", "mouse", "gamepad", "keyboard", "als"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "compassmotion", "compassmotionaccessory", "orientation", "stylus", "mouse", "gamepad", "keyboard", "als"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}
@@ -771,6 +784,26 @@ func readRegistryBytes(b []byte) (value, error) {
 	return r.value(0)
 }
 
+func encodeDT(n *dtNode) []byte {
+	var b []byte
+	b = append(b, u32(uint32(len(n.props)))...)
+	b = append(b, u32(uint32(len(n.children)))...)
+	for _, p := range n.props {
+		name := make([]byte, 32)
+		copy(name, p.name)
+		b = append(b, name...)
+		b = append(b, u32(uint32(len(p.value)))...)
+		b = append(b, p.value...)
+		for len(b)%4 != 0 {
+			b = append(b, 0)
+		}
+	}
+	for _, c := range n.children {
+		b = append(b, encodeDT(c)...)
+	}
+	return b
+}
+
 func TestMigrateBacklightControl(t *testing.T) {
 	node := nodeValue(&regNode{name: "backlight", props: vDict{{"LmaxProduct", vData(u32(500 << 16))}}})
 	next := &ids{42}
@@ -783,6 +816,174 @@ func TestMigrateBacklightControl(t *testing.T) {
 	driver, _, _ := registryNodes(children[0])
 	if id, _ := driver.get("id"); id != vNum(42) {
 		t.Errorf("driver ID %v", id)
+	}
+}
+
+func TestClampBacklightEDRHeadroom(t *testing.T) {
+	dt := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte("iPhone14,7\x00")},
+		},
+		children: []*dtNode{{
+			props: []dtProp{
+				{name: "name", value: []byte("backlight\x00")},
+				{name: "LmaxProduct", value: u32(1200 << 16)},
+				{name: "LmidProduct", value: u32(155 << 16)},
+				{name: "LminProduct", value: u32(2 << 16)},
+				{name: "EDRPotentialHeadroom", value: u32(8 << 16)},
+				{name: "EDRReferenceHeadroom", value: u32(12 << 16)},
+			},
+		}},
+	}
+	reg := buildRegistry(dt, false)
+	var findBacklight func(n *regNode) *regNode
+	findBacklight = func(n *regNode) *regNode {
+		if n.name == "backlight" {
+			return n
+		}
+		for _, c := range n.children {
+			if f := findBacklight(c); f != nil {
+				return f
+			}
+		}
+		return nil
+	}
+	bl := findBacklight(reg)
+	if bl == nil {
+		t.Fatal("missing backlight node")
+	}
+	for _, key := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
+		v, _ := bl.props.get(key)
+		d, ok := v.(vData)
+		if !ok || len(d) != 4 {
+			t.Fatalf("%s = %#v, want 4-byte vData", key, v)
+		}
+		if got := le.Uint32(d); got != 1<<16 {
+			t.Errorf("%s = %#x, want 0x10000 (1.0)", key, got)
+		}
+	}
+	// Panel calibration remains intact so the brightness slider still maps the full range.
+	if v, _ := bl.props.get("LmaxProduct"); le.Uint32(v.(vData)) != 1200<<16 {
+		t.Errorf("LmaxProduct changed: %#v", v)
+	}
+
+	// Legacy migration without a retained DeviceTree clamps existing backlight properties too.
+	dir := t.TempDir()
+	legacy := buildRegistry(dt, false)
+	legacyBL := findBacklight(legacy)
+	legacyBL.props.set("EDRPotentialHeadroom", vData(u32(8<<16)))
+	legacyBL.props.set("EDRReferenceHeadroom", vData(u32(12<<16)))
+	regDir := filepath.Join(dir, registryDir)
+	if err := os.MkdirAll(regDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRegistryAndStamp(regDir, nodeValue(legacy), "18\n"); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := refreshRegistry(dir, "")
+	if err != nil || !changed {
+		t.Fatalf("refreshRegistry(18) = (%v, %v), want (true, nil)", changed, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(regDir, registryStamp)); err != nil || string(b) != registryVersion {
+		t.Fatalf("migrated stamp = %q (%v), want %q", b, err, registryVersion)
+	}
+	migrated, err := readRegistry(filepath.Join(regDir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var findMigrated func(v value) vDict
+	findMigrated = func(v value) vDict {
+		node, children, ok := registryNodes(v)
+		if !ok {
+			return nil
+		}
+		if name, _ := node.get("name"); name == vStr("backlight") {
+			props, _ := node.get("props")
+			d, _ := props.(vDict)
+			return d
+		}
+		for _, c := range children {
+			if d := findMigrated(c); d != nil {
+				return d
+			}
+		}
+		return nil
+	}
+	props := findMigrated(migrated)
+	if props == nil {
+		t.Fatal("migrated registry missing backlight node")
+	}
+	for _, key := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
+		v, _ := props.get(key)
+		d, ok := v.(vData)
+		if !ok || len(d) != 4 || le.Uint32(d) != 1<<16 {
+			t.Errorf("migrated %s = %#v, want 0x10000 (1.0)", key, v)
+		}
+	}
+
+	// Retained DeviceTree refresh upgrades phone (18 -> 19) and iPad (pad-9 -> pad-10)
+	// and rebuilds with clamped headroom.
+	for _, tc := range []struct {
+		model, oldStamp, wantStamp string
+	}{
+		{"iPhone14,7", "18\n", registryVersion},
+		{"iPad14,1", "pad-9\n", padRegistryVersion},
+	} {
+		root := t.TempDir()
+		rdir := filepath.Join(root, registryDir)
+		if err := os.MkdirAll(rdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		modelDT := &dtNode{
+			props: []dtProp{
+				{name: "name", value: []byte("device-tree\x00")},
+				{name: "model", value: []byte(tc.model + "\x00")},
+			},
+			children: dt.children,
+		}
+		if err := os.WriteFile(filepath.Join(rdir, registryTree), encodeDT(modelDT), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRegistryAndStamp(rdir, nodeValue(legacy), tc.oldStamp); err != nil {
+			t.Fatal(err)
+		}
+		rebuilt, err := refreshRegistry(root, "")
+		if err != nil || !rebuilt {
+			t.Fatalf("%s refreshRegistry(%q) = (%v, %v), want (true, nil)", tc.model, tc.oldStamp, rebuilt, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(rdir, registryStamp)); err != nil || string(b) != tc.wantStamp {
+			t.Fatalf("%s stamp = %q (%v), want %q", tc.model, b, err, tc.wantStamp)
+		}
+		refreshed, err := readRegistry(filepath.Join(rdir, registryFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rp := findMigrated(refreshed)
+		if rp == nil {
+			t.Fatalf("%s refreshed registry missing backlight node", tc.model)
+		}
+		for _, key := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
+			v, _ := rp.get(key)
+			if d, ok := v.(vData); !ok || len(d) != 4 || le.Uint32(d) != 1<<16 {
+				t.Errorf("%s refreshed %s = %#v, want 0x10000 (1.0)", tc.model, key, v)
+			}
+		}
+	}
+
+	// Values already <= 1.0 and missing keys are left untouched.
+	untouched := vDict{{"EDRPotentialHeadroom", vData(u32(0x8000))}}
+	clampBacklightEDRHeadroom(&untouched)
+	if got := le.Uint32(untouched[0].v.(vData)); got != 0x8000 {
+		t.Errorf("sub-1.0 headroom mutated: %#x", got)
+	}
+	if _, i := untouched.get("EDRReferenceHeadroom"); i >= 0 {
+		t.Errorf("missing EDRReferenceHeadroom was synthesized")
+	}
+	exact := vDict{{"EDRPotentialHeadroom", vData(u32(1 << 16))}}
+	clampBacklightEDRHeadroom(&exact)
+	if got := le.Uint32(exact[0].v.(vData)); got != 1<<16 {
+		t.Errorf("exact 1.0 headroom mutated: %#x", got)
 	}
 }
 
@@ -849,26 +1050,6 @@ func TestOmitANEDeviceTreeNode(t *testing.T) {
 
 	// Existing phone (v14) and iPad (pad-5) roots with a retained DeviceTree rebuild and
 	// drop ane on refresh.
-	var encodeDT func(n *dtNode) []byte
-	encodeDT = func(n *dtNode) []byte {
-		var b []byte
-		b = append(b, u32(uint32(len(n.props)))...)
-		b = append(b, u32(uint32(len(n.children)))...)
-		for _, p := range n.props {
-			name := make([]byte, 32)
-			copy(name, p.name)
-			b = append(b, name...)
-			b = append(b, u32(uint32(len(p.value)))...)
-			b = append(b, p.value...)
-			for len(b)%4 != 0 {
-				b = append(b, 0)
-			}
-		}
-		for _, c := range n.children {
-			b = append(b, encodeDT(c)...)
-		}
-		return b
-	}
 	attachANE := func(reg *regNode) {
 		next := &ids{maxRegistryID(nodeValue(reg)) + 1}
 		reg.children[1].children = append(reg.children[1].children, &regNode{
@@ -1185,13 +1366,13 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 	groupRel := filepath.Join("private", "var", "containers", "Shared", "SystemGroup",
 		"systemgroup.com.apple.mobilegestaltcache", "Library", "Caches", "com.apple.MobileGestalt.plist")
 
-	// Rebuild from retained DeviceTree for phone (18 -> 19) and iPad (pad-9 -> pad-10).
+	// Rebuild from retained DeviceTree for phone (20 -> 21) and iPad (pad-11 -> pad-12).
 	for _, tc := range []struct {
 		name, oldStamp, wantStamp string
 		tree                      []byte
 	}{
-		{"phone", "18\n", registryVersion, tinyTree()},
-		{"ipad", "pad-9\n", padRegistryVersion, padTree()},
+		{"phone", "20\n", registryVersion, tinyTree()},
+		{"ipad", "pad-11\n", padRegistryVersion, padTree()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1377,10 +1558,10 @@ func TestFillZeroDeviceTreeProperties(t *testing.T) {
 		wantBoard []byte
 		useECID   bool
 	}{
-		{"iPhone14,7", false, "18\n", registryVersion, u32(0x8110), u32(0x0E), true},
-		{"iPad14,1", false, "pad-9\n", padRegistryVersion, u32(0x8110), u32(0x04), true},
-		{"Watch7,1", false, "3.5\n", watchRegistryVersion, u32(0x8310), u32(0x08), false},
-		{"MacBookAir10,1", true, "mac-7\n", macRegistryVersion, u32(0x8103), u32(0x22), true},
+		{"iPhone14,7", false, "20\n", registryVersion, u32(0x8110), u32(0x0E), true},
+		{"iPad14,1", false, "pad-11\n", padRegistryVersion, u32(0x8110), u32(0x04), true},
+		{"Watch7,1", false, "3.6\n", watchRegistryVersion, u32(0x8310), u32(0x08), false},
+		{"MacBookAir10,1", true, "mac-10\n", macRegistryVersion, u32(0x8103), u32(0x22), true},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			root := t.TempDir()

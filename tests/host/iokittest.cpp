@@ -1948,6 +1948,40 @@ static void test_swap() {
   expect("swap asked: and is asked that way from then on", plain ? 1 : 0, 1);
 }
 
+// APFSExtendedSpaceInfo: AppleAPFSContainer selector 8 through io_connect_method_var_output, an
+// XML dictionary out of line keyed by the container's disk and each volume's BSD name.
+static void test_apfs_space_info() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  expect("find AppleAPFSContainer", node != ~0ull, 1);
+  if (node == ~0ull) return;
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open AppleAPFSContainer", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto call = [&](uint32_t selector, std::string* ool) {
+    std::string req;
+    put32(req, selector);
+    put32(req, 0);  // scalar inputs
+    put32(req, 0);  // inband input
+    put64(req, 0);  // ool_input
+    put64(req, 0);  // ool_input_size
+    put32(req, 0);  // inband output capacity
+    put32(req, 0);  // scalar outputs
+    return ask(2872, static_cast<uint32_t>(conn), req, nullptr, mig::Kobj::kIoConnect, nullptr, ool);
+  };
+  std::string ool;
+  expect("APFS space info", call(8, &ool), 0);
+  expect("APFS space info is XML", ool.rfind("<dict>", 0) == 0 && !ool.empty() && ool.back() == 0, 1);
+  expect("APFS space info keys the container's disk",
+         ool.find("<key>disk1</key>") != std::string::npos && ool.find("<key>Volume count</key>") != std::string::npos, 1);
+  expect("APFS space info has the Data volume",
+         ool.find("<key>disk1s2</key>") != std::string::npos && ool.find("<key>fs_used</key>") != std::string::npos, 1);
+  expect("APFS other selectors unsupported", call(9, &ool) != 0, 1);
+}
+
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
 // SpringBoard) answer the same DER set, sls = 3: a device without a passcode.
 static void test_keystore() {
@@ -2245,6 +2279,17 @@ int main() {
       {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  // The APFS layers on the partition, as fwprep builds a Mac's: scheme, synthesized disk1,
+  // container, one Data volume.
+  auto apfs_node = [](const char* cls, uint64_t id, Val props, Val kids) {
+    return Val::dictOf({{"name", Val(cls)}, {"class", Val(cls)}, {"chain", Val::arrOf({Val(cls), Val("IOService")})},
+                        {"id", Val(id)}, {"planes", Val(1)}, {"props", props}, {"children", kids}});
+  };
+  Val apfsScheme = apfs_node("AppleAPFSContainerScheme", 40, Val::dictOf({}), Val::arrOf({
+      apfs_node("AppleAPFSMedia", 41, Val::dictOf({{"BSD Name", Val("disk1")}, {"Whole", Val(true)}}), Val::arrOf({
+          apfs_node("AppleAPFSContainer", 42, Val::dictOf({}), Val::arrOf({
+              apfs_node("AppleAPFSVolume", 43, Val::dictOf({{"BSD Name", Val("disk1s2")}, {"RoleValue", Val(uint64_t{0x40})}}),
+                        Val::arrOf({}))}))}))}));
   // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
   // inserts one so parent iteration from disk0s1 finds it and its child IOMedia size.
   Val containerMedia = Val::dictOf({
@@ -2252,7 +2297,7 @@ int main() {
       {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(16)}, {"planes", Val(1)},
       {"props", Val::dictOf({{"BSD Name", Val("disk0s1")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{128} << 30)}})},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({apfsScheme})},
   });
   Val physicalDisk = Val::dictOf({
       {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
@@ -2472,6 +2517,7 @@ int main() {
   test_interrupted_carplay_detach();
   test_keystore();
   test_user_volume();
+  test_apfs_space_info();
   test_aks_ref_key_dispatch();
 
   // Battery interest registration must succeed when the battery link is enabled even
@@ -3782,6 +3828,97 @@ auto test_compass_motion = []() {
                child_media != ~0ull && conforms_to(child_media, "IOMedia"), 1);
       }
     }
+  }
+
+  // GPU utilization cache expiry & throttling regression tests (follow-up to #4055).
+  {
+    struct FakeKgsl {
+      const char* reply = nullptr;  // nullptr simulates failed open/read
+      int reads = 0;
+    };
+    auto fake_read = [](char* buf, size_t size, void* ctx) -> bool {
+      auto* k = static_cast<FakeKgsl*>(ctx);
+      ++k->reads;
+      if (!k->reply) return false;
+      snprintf(buf, size, "%s", k->reply);
+      return true;
+    };
+    constexpr uint64_t kMs = 1'000'000ULL;
+    constexpr uint64_t kSec = 1'000'000'000ULL;
+
+    iokit::GpuBusyState st{};
+    FakeKgsl kgsl{};
+
+    // Startup: no valid sample yet -> 0, and allow_sample=false never reads KGSL.
+    expect("gpu util startup non-sampling returns 0",
+           iokit::sample_gpu_utilization(st, 10 * kSec, false, fake_read, &kgsl), 0);
+    expect("gpu util non-sampling does not read KGSL", kgsl.reads, 0);
+
+    // Failed read at startup keeps 0.
+    expect("gpu util startup failed read returns 0",
+           iokit::sample_gpu_utilization(st, 10 * kSec, true, fake_read, &kgsl), 0);
+    expect("gpu util startup failed read attempted once", kgsl.reads, 1);
+
+    // 200 ms throttle suppresses second read within window.
+    kgsl.reply = "14 100\n";
+    expect("gpu util throttled read skips KGSL",
+           iokit::sample_gpu_utilization(st, 10 * kSec + 100 * kMs, true, fake_read, &kgsl), 0);
+    expect("gpu util throttled read did not increment reads", kgsl.reads, 1);
+
+    // Valid 14% sample after 200 ms.
+    const uint64_t t_valid = 10 * kSec + 250 * kMs;
+    expect("gpu util valid 14% sample",
+           iokit::sample_gpu_utilization(st, t_valid, true, fake_read, &kgsl), 14);
+    expect("gpu util valid read count", kgsl.reads, 2);
+
+    // Transient "0 0" within grace period preserves 14% without refreshing valid timestamp.
+    kgsl.reply = "0 0\n";
+    expect("gpu util transient 0 0 preserves 14% at +300ms",
+           iokit::sample_gpu_utilization(st, t_valid + 300 * kMs, true, fake_read, &kgsl), 14);
+    expect("gpu util transient 0 0 read count", kgsl.reads, 3);
+
+    // Malformed read at +600ms still preserves 14% within 1s grace period.
+    kgsl.reply = "garbage\n";
+    expect("gpu util malformed read preserves 14% at +600ms",
+           iokit::sample_gpu_utilization(st, t_valid + 600 * kMs, true, fake_read, &kgsl), 14);
+
+    // Failed read at +999ms still preserves 14%.
+    kgsl.reply = nullptr;
+    expect("gpu util failed read preserves 14% at +999ms",
+           iokit::sample_gpu_utilization(st, t_valid + 999 * kMs, true, fake_read, &kgsl), 14);
+
+    // Non-sampling read at +1000ms expires to 0 without opening KGSL.
+    const int reads_before_expire = kgsl.reads;
+    expect("gpu util non-sampling expires at +1000ms",
+           iokit::sample_gpu_utilization(st, t_valid + 1000 * kMs, false, fake_read, &kgsl), 0);
+    expect("gpu util non-sampling expiry does not read KGSL", kgsl.reads, reads_before_expire);
+
+    // Throttled sampling read at +1050ms (51ms after +999ms attempt) also expires to 0.
+    kgsl.reply = "99 100\n";
+    expect("gpu util throttled read also expires at +1050ms",
+           iokit::sample_gpu_utilization(st, t_valid + 1050 * kMs, true, fake_read, &kgsl), 0);
+    expect("gpu util throttled expiry does not read KGSL", kgsl.reads, reads_before_expire);
+
+    // Repeated "0 0" past expiry keeps reporting 0.
+    kgsl.reply = "0 0\n";
+    expect("gpu util repeated 0 0 past expiry returns 0",
+           iokit::sample_gpu_utilization(st, t_valid + 1300 * kMs, true, fake_read, &kgsl), 0);
+
+    // Fresh nonzero recovery immediately registers.
+    kgsl.reply = "37 100\n";
+    const uint64_t t_recover = t_valid + 1600 * kMs;
+    expect("gpu util fresh nonzero recovery",
+           iokit::sample_gpu_utilization(st, t_recover, true, fake_read, &kgsl), 37);
+
+    // Valid zero (busy=0, total>0) immediately drops to 0 without waiting for grace period.
+    kgsl.reply = "0 1000\n";
+    expect("gpu util valid zero drops immediately after load",
+           iokit::sample_gpu_utilization(st, t_recover + 250 * kMs, true, fake_read, &kgsl), 0);
+
+    // Clamping > 100% and rounding check.
+    kgsl.reply = "150 100\n";
+    expect("gpu util clamps to 100",
+           iokit::sample_gpu_utilization(st, t_recover + 500 * kMs, true, fake_read, &kgsl), 100);
   }
 
   std::string rm = std::string("rm -rf ") + root;

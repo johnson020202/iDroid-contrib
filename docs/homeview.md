@@ -5,47 +5,26 @@ This targets the tabletop HomeView, **HomeAccessory17,1 (J490AP), 27.3
 build 24V669**. The system identifies itself as Apple TVOS but runs BreadBoard
 on a square touch display. The wall model and HomePod are outside this port.
 
-## One-time import
+The app downloads and prepares it like the other systems, no computer needed: choose
+**HomeView Software** on the welcome screen or **Settings → Device → Apple HomeView**.
+It lives in `files/homeview/`, separate from Apple TV and the other guests.
 
-Use a Mac with Xcode, Go, Python 3 and adb, and a debuggable iDroid APK built
-from this revision with the Watch Metal client and GPU host. Follow the
-[GPU and Android requirements](tvos.md#requirements) for Apple TV. Allow 45 GiB
-free on the Mac and 26 GiB on Android. Keep the phone awake and connected.
-The Mac needs network access during extraction.
+## Requirements
 
-Set `IPSW` to the absolute path of your original
-`HomeAccessory17,1,HomeAccessory17,2_27.3_24V669_Restore.ipsw`.
-From the repository root, with a fresh output directory, run:
+- The device and the APK need what [Apple TV](tvos.md#requirements) needs. Use hardware
+  rendering.
+- Allow 29 GB free. The download is 7.4 GB and the installed system 14.1 GB. The download
+  is deleted after the installation. An IPSW already on the phone
+  (`HomeAccessory17,1,HomeAccessory17,2_27.3_24V669_Restore.ipsw`) needs 21.6 GB.
 
-```sh
-scripts/build-fwprep.sh host
-mkdir -p work/homeview
-python3 - "$IPSW" <<'PY'
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as archive:
-    for member in ("141-74088-081.dmg.aea", "Firmware/all_flash/DeviceTree.j490ap.im4p"):
-        archive.extract(member, "work/homeview")
-PY
-build/host/fwprep extract work/homeview/141-74088-081.dmg.aea work/homeview/system
-adb devices
-export ANDROID_SERIAL=...  # select your phone
-scripts/tvos.sh work/homeview/system work/homeview/Firmware/all_flash/DeviceTree.j490ap.im4p
-```
-
-The shared importer checks the build and board before packing the volume.
-It prepares the graphics client from the installed APK and stores HomeView in
-`files/homeview/`, separate from Apple TV and other guests. It refuses to
-overwrite an existing installation. After an interrupted import, wait for
-the script to stop before clearing its staging directory with
-`adb shell run-as dev.idroid.panel rm -rf files/homeview/import`.
+The firmware is an ordinary IPSW laid out as the watch's, with the shared cache on the
+System volume. The guest's Metal client is made as [Apple TV's](tvos.md#the-firmware) is,
+at every boot.
 
 ## Opening HomeView
 
-Reopen iDroid and select **HomeView Software 27.3** on the welcome screen. If another
-guest is active, long-press the launcher icon, then choose **Settings → Device
-→ Apple HomeView**. Use hardware rendering. Touch the picture directly.
-Use Settings to switch guests or delete the system. Reinstalling requires
-another import.
+If another guest is active, long-press the launcher icon, then choose **Settings → Device
+→ Apple HomeView**. Touch the picture directly. Settings also deletes the system.
 
 Swipe up from the bottom edge of the **square display**, above the lower
 black margin, to open the launcher or return from an app. Swipe up from

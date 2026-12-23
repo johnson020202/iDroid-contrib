@@ -2908,7 +2908,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
     // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
-    case B_fsync: case B_fsync_nocancel: {
+    // fdatasync asks for less than fsync and is answered the same way.
+    case B_fsync: case B_fsync_nocancel: case B_fdatasync: {
       struct stat st;
       if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
       else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);

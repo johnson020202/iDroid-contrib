@@ -152,6 +152,8 @@ func migrateRegistry(root, dir string) error {
 				battery = true
 			case name == vStr("gamepad"):
 				replace = gamepadService
+			case name == vStr("stylus"):
+				replace = stylusService
 			case name == vStr("mouse"):
 				replace = mouseService
 			default:
@@ -167,7 +169,7 @@ func migrateRegistry(root, dir string) error {
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
-		for _, n := range append(motionServices(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{})) {
+		for _, n := range append(motionServices(&ids{}), stylusService(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{})) {
 			if !names[vStr(n.name)] {
 				n.id = next.take()
 				services = append(services, nodeValue(n))
@@ -177,6 +179,7 @@ func migrateRegistry(root, dir string) error {
 		platform.set("children", services)
 		singleFramebufferLayer(v)
 		addBacklightControl(v, next)
+		clampBacklightEDR(v)
 		removeDeviceTreeNodes(v)
 		wrapBlockStorageDevice(v, next)
 		fillZeroDeviceTreeProps(v, migFills)
@@ -248,6 +251,27 @@ func addBacklightControl(v value, next *ids) {
 	}
 	for _, child := range children {
 		addBacklightControl(child, next)
+	}
+}
+
+// clampBacklightEDR clamps EDR headroom properties on the DeviceTree backlight node
+// in legacy registries migrated without a retained DeviceTree.
+func clampBacklightEDR(v value) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if name, _ := node.get("name"); name == vStr("backlight") {
+		if props, i := node.get("props"); i >= 0 {
+			if d, ok := props.(vDict); ok {
+				clampBacklightEDRHeadroom(&d)
+				node[i].v = d
+			}
+		}
+		return
+	}
+	for _, child := range children {
+		clampBacklightEDR(child)
 	}
 }
 

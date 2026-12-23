@@ -226,3 +226,76 @@ func TestPBZReaderClose(t *testing.T) {
 		t.Error("still reading")
 	}
 }
+
+func TestArchiveLargeBlobSkipFailsOnShortStream(t *testing.T) {
+	bigBlob := append([]byte("DATC"), 0, 0, 0, 0, 0, 0, 0, 0x80) // 1 << 63 little-endian
+	var stream []byte
+	stream = append(stream, aaHeader("YAA1", aaUint("TYP", 1, 'F'), aaString("PAT", "huge"), bigBlob)...)
+	stream = append(stream, aaFile("YAA1", "after", 0o644, []byte("ok"))...)
+
+	a := newAAReader(bytes.NewReader(stream))
+	if _, err := a.Next(); err != nil {
+		t.Fatalf("first entry: %v", err)
+	}
+	if _, err := a.Next(); err == nil {
+		t.Fatal("expected error skipping truncated 1<<63 blob")
+	}
+}
+
+func TestOTAPayloadRejectsSymlinkEscapes(t *testing.T) {
+	if _, err := safeRel("."); err == nil {
+		t.Error("safeRel(\".\") passed")
+	}
+
+	outside := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "target.txt")
+	if err := os.WriteFile(outsideFile, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(entries ...[]byte) (string, error) {
+		dest := t.TempDir()
+		w := &otaWriter{dest: dest, sem: make(chan struct{}, 2)}
+		err := w.payload(bytes.NewReader(pbzStored('m', bytes.Join(entries, nil), 1024)))
+		return dest, err
+	}
+
+	linkDir := aaHeader("YAA1", aaUint("TYP", 1, 'L'), aaString("PAT", "escape"), aaString("LNK", outside))
+	collidingDir := aaHeader("YAA1", aaUint("TYP", 1, 'D'), aaString("PAT", "escape"), aaUint("MOD", 2, 0o755))
+	if _, err := run(linkDir, collidingDir); err == nil {
+		t.Error("expected error for directory colliding with symlink")
+	}
+
+	fileThroughLink := aaFile("YAA1", "escape/pwned", 0o644, []byte("bad"))
+	if _, err := run(linkDir, fileThroughLink); err == nil {
+		t.Error("expected error for file under symlink parent")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "pwned")); err == nil {
+		t.Error("created escape/pwned outside destination")
+	}
+
+	linkFile := aaHeader("YAA1", aaUint("TYP", 1, 'L'), aaString("PAT", "filelink"), aaString("LNK", outsideFile))
+	overwriteFile := aaFile("YAA1", "filelink", 0o644, []byte("pwned"))
+	if _, err := run(linkFile, overwriteFile); err == nil {
+		t.Error("expected error overwriting symlink with O_NOFOLLOW")
+	}
+	if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "original" {
+		t.Errorf("outsideFile modified: %q, %v", got, err)
+	}
+
+	dest := t.TempDir()
+	w := &otaWriter{dest: dest, sem: make(chan struct{}, 2)}
+	okPayload := bytes.Join([][]byte{
+		aaFile("YAA1", "src", 0o644, []byte("data")),
+		linkDir,
+	}, nil)
+	if err := w.payload(bytes.NewReader(pbzStored('m', okPayload, 1024))); err != nil {
+		t.Fatalf("setup payload: %v", err)
+	}
+	if err := w.links([]byte("=src\n+escape/link\n")); err == nil {
+		t.Error("expected error for link under symlink parent")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "link")); err == nil {
+		t.Error("created hard link escape/link outside destination")
+	}
+}

@@ -604,8 +604,9 @@ final class Ui {
         choices.addView(list, new FrameLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
         if (labels.length > 8) {
+            // Let the list shrink in short windows, keeping the title and Cancel visible.
             cardBox.addView(choices, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(52 * 8)));
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(52 * 8), 1));
         } else {
             cardBox.addView(choices, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));

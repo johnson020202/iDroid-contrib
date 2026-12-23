@@ -518,6 +518,7 @@ std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
+bool g_native_island = false;
 Lock g_load_lock;
 // The host's input devices: services of the generic desktop page.
 constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsageGamepad = 0x05, kUsageKeyboard = 0x06;
@@ -1244,7 +1245,7 @@ void size_disk() {
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     auto& n = g_nodes[i];
     if (n.id > top) top = n.id;
-    if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
+    if (n.cls != "IOMedia" && n.cls != "AppleAPFSMedia" && n.cls != "AppleAPFSVolume") continue;
     if (n.cls == "IOMedia" && conforms(n, "AppleAPFSMedia") && identity::homeview() && !formatted_container())
       std::erase(n.chain, "AppleAPFSMedia");
     for (auto& kv : n.props.dict)
@@ -1474,11 +1475,11 @@ void load() {
   Node* product = nullptr;
   for (auto& n : g_nodes)
     if (n.name == "product") product = &n;
-  bool native_island = false;
+  g_native_island = false;
   if (product)
     if (const Value* v = product->props.get("island-notch-location"))
-      native_island = v->s.find_first_not_of('\0') != std::string::npos;
-  if (product && identity::phone() && (g_dynamic_island || native_island)) {
+      g_native_island = v->s.find_first_not_of('\0') != std::string::npos;
+  if (product && identity::phone() && (g_dynamic_island || g_native_island)) {
     // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
     // around it, the corners) follows /product's artwork-device-subtype and
     // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
@@ -1498,7 +1499,7 @@ void load() {
       d.s.assign(reinterpret_cast<const char*>(&v), 4);
       return d;
     };
-    if (!native_island) set_prop(product->props, "island-notch-location", u32(1));
+    if (!g_native_island) set_prop(product->props, "island-notch-location", u32(1));
     set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
     // The radius in pixels, then the scale it is at.
     Value corner = u32(model->corner * scale);
@@ -4198,15 +4199,18 @@ const MotionSensor* motion_sensor_of(int node) {
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
 void service_properties(int node, uint32_t generation, const Request& rq) {
+  if (!(rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) || rq.size < 24 + 4 + 16) return;
   uint32_t count = 0;
-  if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
-  if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
+  memcpy(&count, rq.body, 4);
+  if (!count || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
   uint64_t addr;
   uint32_t size;
   memcpy(&addr, rq.body + 4, 8);
   memcpy(&size, rq.body + 4 + 12, 4);
+  if (!size || size > (1u << 20) || !vm::range_in_guest(addr, size)) return;
+  std::string raw(size, '\0');
   Value v;
-  if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
+  if (!trap::copy_in(raw.data(), addr, size) || !parse_matching(raw, &v))
     return;
   if (int slot = g_nodes[node].gamepad; slot >= 0) {
     std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -5236,6 +5240,12 @@ void init_input() {
   std::copy_n(hostlink::boot_keyboards, hostlink::kKeyboards, g_inputs->keyboards);
 }
 
+bool has_dynamic_island() {
+  if (g_dynamic_island) return true;
+  load();
+  return g_native_island;
+}
+
 uint64_t sample_gpu_utilization(GpuBusyState& state, uint64_t now_ns, bool allow_sample,
                                 bool (*read_sample)(char* buf, size_t size, void* ctx),
                                 void* ctx) {
@@ -5627,8 +5637,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2889) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          if (!vm::range_in_guest(buf, bytes.size())) { out.ret = kIOReturnBadArgument; return true; }
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (!vm::range_in_guest(buf, bytes.size()) ||
+              (!bytes.empty() && !trap::copy_out(buf, bytes.data(), bytes.size()))) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -5660,8 +5673,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2888) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          if (!vm::range_in_guest(buf, bytes.size())) { out.ret = kIOReturnBadArgument; return true; }
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (!vm::range_in_guest(buf, bytes.size()) ||
+              (!bytes.empty() && !trap::copy_out(buf, bytes.data(), bytes.size()))) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -6087,11 +6103,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         if (ool_addr && ool_out) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size()) ||
+              (!so.empty() && !trap::copy_out(ool_addr, so.data(), so.size()))) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
           ool_written = so.size();
           inband_out = 0;
         } else {
@@ -6125,11 +6141,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (out.ret) return true;
         oscal.resize(scalar_out);
         if (ool) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size()) ||
+              (!so.empty() && !trap::copy_out(ool_addr, so.data(), so.size()))) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
           ool_written = so.size();
           inband_out = 0;
         } else {
@@ -6623,8 +6639,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             if (cur_orient < 1 || cur_orient > 6) cur_orient = 1;
             oq.e.usage = 100 + cur_orient;
             if (ool_addr && ool_out) {
-              if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);
+              if (ool_out < sizeof oq || !trap::copy_out(ool_addr, &oq, sizeof oq)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
               ool_written = sizeof oq;
               inband_out = 0;
             } else {
@@ -6659,8 +6677,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               q.e.down = g_ringer_on;
             }
             if (ool_addr && ool_out) {
-              if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+              if (ool_out < sizeof q || !trap::copy_out(ool_addr, &q, sizeof q)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
               ool_written = sizeof q;
               inband_out = 0;
             } else {

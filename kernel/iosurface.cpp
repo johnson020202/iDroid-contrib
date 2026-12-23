@@ -766,6 +766,15 @@ void unpin_local(uint32_t id) {
   }
 }
 
+void undo_lock_write(uint32_t id) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (auto& l : g_local) {
+    if (l.id != id) continue;
+    if (l.writers) --l.writers;
+    return;
+  }
+}
+
 // Return its memory to the system and guarantee zeros for the next surface.
 bool clear_ram(int fd, const Surface& s) {
   int rc;
@@ -1639,7 +1648,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
         if (index == 2 && word(addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
         seed = (index == 3 && !read_only) ? word(addr, kStSeed)->fetch_add(1) + 1 : word(addr, kStSeed)->load();
       }
-      if (p[2] && !trap::copy_out(p[2], &seed, 4)) return static_cast<uint32_t>(kIOReturnBadArgument);
+      if (p[2] && !trap::copy_out(p[2], &seed, 4)) {
+        if (index == 2 && !read_only) undo_lock_write(id);
+        return static_cast<uint32_t>(kIOReturnBadArgument);
+      }
       return 0;
     }
     case 4: {

@@ -1766,6 +1766,17 @@ int main() {
                       !iosurface::trap(2, writer) && !iosurface::trap(3, writer) && published(ram_id) &&
                       !iosurface::trap(3, writer) && published(0),
                   "each export during a write refreshes the GPU until the last writer unlocks");
+            const size_t ro_pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            void* ro_seed = mmap(nullptr, ro_pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (ro_seed != MAP_FAILED) {
+              const uint64_t saved_hi = vm::g_guest_hi;
+              vm::g_guest_hi = UINT64_MAX;
+              const uint64_t bad_writer[6] = {ram_id, 0, reinterpret_cast<uint64_t>(ro_seed)};
+              check(iosurface::trap(2, bad_writer) == 0xe00002c2u && published(0),
+                    "failed write lock with read-only seed* leaves no writer counted");
+              vm::g_guest_hi = saved_hi;
+              munmap(ro_seed, ro_pg);
+            }
           } else {
             check(false, "register surface for port export");
           }

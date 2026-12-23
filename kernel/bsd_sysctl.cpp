@@ -25,10 +25,10 @@
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
-#include "memobj.h"
 #include "path.h"
 #include "proc.h"
 #include "sensors.h"
+#include "signals.h"
 #include "sysctl_reply.h"
 #include "trap.h"
 #include "vm.h"
@@ -503,20 +503,25 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
 }  // namespace
 
 // The guest's memory as XNU's copyin/copyout reach it: an address not mapped (writable, for
-// a write) is EFAULT for the caller, not a fault in ikernel. A copy-on-write snapshot is
-// write-protected until written (memobj::prepare_write).
-// Only the guest's range counts: ikernel's own memory is mapped in the same process.
+// a write) is EFAULT for the caller, not a fault in ikernel. Only the guest's range counts:
+// ikernel's own memory is mapped in the same process.
+// The bytes are copied in place, so a page that the guest's own access would have had made
+// ready is made ready here too, by the same fault handler: a cross-task mapping not touched
+// yet, a copy-on-write snapshot, memory being made shareable. The handler finds a guest
+// thread's block by its signal stack. ikernel's own threads (the kevent timer) have none,
+// so for them the host's kernel copies, which raises no fault and refuses such a page.
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
+  if (self_thread()) return idroid_guest_write(dst, reinterpret_cast<const void*>(src), n) == 0;
   iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
   return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (!vm::range_in_guest(dst, n)) return false;
+  if (self_thread()) return idroid_guest_write(reinterpret_cast<void*>(dst), src, n) == 0;
   iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
-  auto write = [&] { return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n); };
-  return write() || (memobj::prepare_write(dst, n) && write());
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 
 namespace {

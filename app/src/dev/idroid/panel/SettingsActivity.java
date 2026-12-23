@@ -368,6 +368,7 @@ public final class SettingsActivity extends Activity {
             if (!available(page)) page = Page.MAIN;
             textAsset = saved.getString("text");
             showDesktopSetup = saved.getBoolean("desktop_setup", false);
+            homeQuery = saved.getString("home_query", "");
         } else {
             Intent intent = getIntent();
             if (intent != null && intent.hasExtra(EXTRA_PAGE)) {
@@ -401,6 +402,7 @@ public final class SettingsActivity extends Activity {
         out.putString("page", page.name());
         out.putString("text", textAsset);
         out.putBoolean("desktop_setup", showDesktopSetup);
+        if (page == Page.MAIN) out.putString("home_query", homeQuery);
     }
 
     private void goBack() {
@@ -629,7 +631,7 @@ public final class SettingsActivity extends Activity {
         box.setTag("home_search");
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(14), 0, dp(14), 0);
+        box.setPadding(dp(14), dp(6), dp(14), dp(6));
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
         bg.setCornerRadius(dp(24));
@@ -664,8 +666,10 @@ public final class SettingsActivity extends Activity {
         });
         box.addView(query, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
+        box.setMinimumHeight(dp(48));
         LinearLayout.LayoutParams params =
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
         params.topMargin = dp(4);
         params.bottomMargin = dp(10);
         body.addView(box, params);
@@ -742,7 +746,7 @@ public final class SettingsActivity extends Activity {
     private java.util.List<android.content.res.Resources> searchLocaleResources() {
         if (searchLocaleResources == null) {
             searchLocaleResources = new java.util.ArrayList<>();
-            String[] tags = {"en", "tr", "ja", "zh", "zh-Hant", "in", "ms", "ko", "ru", "th", "hi", "pl", "uk", "fil", "nl", "ro", "cs", "bn"};
+            String[] tags = {"ar", "bn", "cs", "de", "en", "es", "fil", "fr", "hi", "in", "ja", "ko", "ms", "nl", "pl", "ro", "ru", "th", "tr", "uk", "vi", "zh", "zh-Hant"};
             android.content.res.Configuration base =
                     new android.content.res.Configuration(getResources().getConfiguration());
             for (String tag : tags) {
@@ -843,7 +847,8 @@ public final class SettingsActivity extends Activity {
     /** Localized row summaries are searchable even when their translations add no English keywords. */
     private int searchSummaryRes(int titleRes) {
         int summaryRes = 0;
-        if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
+        if (titleRes == R.string.phone_immersive) summaryRes = R.string.phone_immersive_detail;
+        else if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
         else if (titleRes == R.string.settings_dynamic_island) summaryRes = R.string.settings_dynamic_island_detail;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
@@ -1050,6 +1055,10 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.phone_quality,
                     "quality render scale resolution 画质 渲染 分辨率", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.phone_immersive,
+                    "tall screen immersive tall screen aspect black bars vertical room "
+                            + searchTranslations(R.string.phone_immersive_detail),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
             indexSetting(R.string.phone_pixel_perfect,
                     "pixel perfect alignment 像素 精确 对齐", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1555,6 +1564,14 @@ public final class SettingsActivity extends Activity {
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
+            ui.switchRow(screen, getString(R.string.phone_immersive),
+                    getString(R.string.phone_immersive_detail),
+                    prefs.getBoolean(PhoneDisplay.IMMERSIVE, false),
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(PhoneDisplay.IMMERSIVE, checked).apply();
+                        hint = getString(R.string.phone_next_boot);
+                        render();
+                    });
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
             ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),
@@ -1988,11 +2005,13 @@ public final class SettingsActivity extends Activity {
             item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             item.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             item.setContentDescription(labels[i]);
-            item.setTextColor(i == current ? ui.bg : ui.textSecondary);
+            item.setTextColor(i == current ? ui.onAccent : ui.textSecondary);
             android.graphics.drawable.RippleDrawable ripple = new android.graphics.drawable.RippleDrawable(
                     ColorStateList.valueOf(rippleColor), null,
                     new android.graphics.drawable.ColorDrawable(Color.WHITE));
             item.setBackground(ripple);
+            item.setPadding(dp(6), dp(8), dp(6), dp(8));
+            item.setMinimumHeight(dp(34));
             item.setOnClickListener(v -> {
                 if (ThemePrefs.mode(this) == mode || !thumb.isEnabled()) return;
                 thumb.setEnabled(false);
@@ -2006,27 +2025,45 @@ public final class SettingsActivity extends Activity {
             items[i] = item;
 
             LinearLayout.LayoutParams itemParams =
-                    new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1);
+                    new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+            itemParams.gravity = Gravity.CENTER_VERTICAL;
             itemParams.leftMargin = i == 0 ? 0 : dp(2);
             itemParams.rightMargin = i == labels.length - 1 ? 0 : dp(2);
             labelRow.addView(item, itemParams);
         }
         segments.addView(labelRow, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL));
 
-        segments.post(() -> {
-            if (current < 0 || current >= items.length) return;
-            View selected = items[current];
-            android.view.ViewGroup.LayoutParams lp = thumb.getLayoutParams();
-            lp.width = selected.getWidth();
-            lp.height = selected.getHeight();
-            thumb.setLayoutParams(lp);
-            thumb.setX(selected.getLeft());
+        segments.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int or, int ob) {
+                if (current < 0 || current >= items.length) {
+                    segments.removeOnLayoutChangeListener(this);
+                    return;
+                }
+                View selected = items[current];
+                if (selected.getWidth() > 0 && selected.getHeight() > 0) {
+                    segments.removeOnLayoutChangeListener(this);
+                    int innerHeight = labelRow.getHeight()
+                            - labelRow.getPaddingTop() - labelRow.getPaddingBottom();
+                    android.view.ViewGroup.LayoutParams lp = thumb.getLayoutParams();
+                    lp.width = selected.getWidth();
+                    lp.height = Math.max(selected.getHeight(), innerHeight);
+                    pill.setCornerRadius(lp.height / 2f);
+                    track.setCornerRadius(segments.getHeight() / 2f);
+                    thumb.setLayoutParams(lp);
+                    thumb.setX(selected.getLeft());
+                }
+            }
         });
 
+        segments.setMinimumHeight(dp(40));
         LinearLayout.LayoutParams trackParams =
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
         trackParams.topMargin = dp(12);
         box.addView(segments, trackParams);
         ui.addGroupItem(card, box);
@@ -2040,9 +2077,14 @@ public final class SettingsActivity extends Activity {
                 .setInterpolator(new android.view.animation.DecelerateInterpolator(1.2f))
                 .start();
         android.view.ViewGroup.LayoutParams lp = thumb.getLayoutParams();
-        if (lp.width != target.getWidth() || lp.height != target.getHeight()) {
+        View row = target.getParent() instanceof View ? (View) target.getParent() : null;
+        int fullHeight = row != null
+                ? row.getHeight() - row.getPaddingTop() - row.getPaddingBottom()
+                : target.getHeight();
+        int targetHeight = Math.max(target.getHeight(), fullHeight);
+        if (lp.width != target.getWidth() || lp.height != targetHeight) {
             lp.width = target.getWidth();
-            lp.height = target.getHeight();
+            lp.height = targetHeight;
             thumb.setLayoutParams(lp);
         }
     }
@@ -2050,7 +2092,7 @@ public final class SettingsActivity extends Activity {
     private void animateThemeText(TextView[] items, int selected) {
         for (int i = 0; i < items.length; i++) {
             final TextView item = items[i];
-            int target = i == selected ? ui.bg : ui.textSecondary;
+            int target = i == selected ? ui.onAccent : ui.textSecondary;
             android.animation.ValueAnimator color = android.animation.ValueAnimator.ofArgb(
                     item.getCurrentTextColor(), target);
             color.setDuration(130);
@@ -2148,7 +2190,7 @@ public final class SettingsActivity extends Activity {
         edit.setBackground(fieldBg);
         edit.setOnFocusChangeListener((v, focused) -> fieldBg.setStroke(
                 Math.max(1, dp(1)), focused ? accent : ui.line));
-        edit.setPadding(dp(14), 0, dp(14), 0);
+        edit.setPadding(dp(14), dp(8), dp(14), dp(8));
         edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
                 | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -2159,7 +2201,8 @@ public final class SettingsActivity extends Activity {
             edit.setText(current);
             edit.setSelection(current.length());
         }
-        inputRow.addView(edit, new LinearLayout.LayoutParams(0, dp(50), 1f));
+        edit.setMinimumHeight(dp(50));
+        inputRow.addView(edit, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         Button random = new Button(this);
         random.setAllCaps(false);
@@ -2169,9 +2212,9 @@ public final class SettingsActivity extends Activity {
         random.setTextColor(accent);
         random.setMinWidth(0);
         random.setMinimumWidth(0);
-        random.setMinHeight(0);
-        random.setMinimumHeight(0);
-        random.setPadding(dp(12), 0, dp(12), 0);
+        random.setMinHeight(dp(50));
+        random.setMinimumHeight(dp(50));
+        random.setPadding(dp(12), dp(8), dp(12), dp(8));
         random.setGravity(Gravity.CENTER);
         random.setStateListAnimator(null);
         GradientDrawable randomBg = new GradientDrawable();
@@ -2186,7 +2229,7 @@ public final class SettingsActivity extends Activity {
             edit.setSelection(generated.length());
         });
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(50));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         rlp.leftMargin = dp(10);
         inputRow.addView(random, rlp);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
@@ -2777,7 +2820,7 @@ public final class SettingsActivity extends Activity {
             pill.setSingleLine(true);
             pill.setTextSize(11);
             pill.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            pill.setTextColor(active ? Color.BLACK : GREY);
+            pill.setTextColor(active ? ui.onAccent : GREY);
             pill.setPadding(dp(7), dp(4), dp(7), dp(4));
             if (active) {
                 GradientDrawable pillBg = new GradientDrawable();

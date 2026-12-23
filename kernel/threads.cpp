@@ -159,6 +159,14 @@ void sync_worker_port(ThreadHost* th, Worker* w);
 // A workqueue creator can return before the new thread enters the live table.
 std::atomic<int> g_starting_workers{0};
 
+// XNU writes the thread's port into its TSD slot along with the TSD base. bsdthread_create has
+// found the slot writable, so this fails only where the program took the memory away since: the
+// thread then faults on it in its own code.
+void store_thread_port(uint64_t tsd, uint32_t port) {
+  if (!trap::copy_out(tsd + g_reg.mach_thread_self_offset, &port, sizeof port))
+    logf("ikernel: thread port %#x: no memory at its TSD %#llx", port, (unsigned long long)tsd);
+}
+
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
@@ -194,9 +202,7 @@ void* host_thread_main(void* arg) {
     idroid_enter_guest_state(&s.state.x[0]);
   }
   th->tsd = s.regs.x18;
-  // XNU writes the thread's port into its TSD slot along with the TSD base.
-  (void)trap::copy_out(s.regs.x18 + g_reg.mach_thread_self_offset, &th->thread_port,
-                       sizeof th->thread_port);
+  store_thread_port(s.regs.x18, th->thread_port);
   // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
   // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
@@ -612,8 +618,7 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
   m.sp = r.sp;
   m.pc = r.pc;
   c.th->tsd = r.x18;
-  (void)trap::copy_out(r.x18 + g_reg.mach_thread_self_offset, &c.th->thread_port,
-                       sizeof c.th->thread_port);
+  store_thread_port(r.x18, c.th->thread_port);
 }
 
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more

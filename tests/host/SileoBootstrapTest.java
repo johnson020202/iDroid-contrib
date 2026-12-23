@@ -220,6 +220,62 @@ public final class SileoBootstrapTest {
             check(Arrays.equals(Files.readAllBytes(hardLinkRoot.resolve("later")), new byte[]{9}),
                     "later regular file extracted");
 
+            // Symlink at .new temp path must not redirect writes outside destRoot.
+            Path outsideFile = Files.write(tmp.resolve("outside.txt"), "original".getBytes(StandardCharsets.UTF_8));
+            Path symTempRoot = Files.createDirectory(tmp.resolve("sym-temp-root"));
+            ByteArrayOutputStream symTempTar = new ByteArrayOutputStream();
+            writeTarEntry(symTempTar, "evil.new", 0777, (byte) '2', "../outside.txt", null);
+            writeTarEntry(symTempTar, "evil", 0644, (byte) '0', null, "safe".getBytes(StandardCharsets.UTF_8));
+            symTempTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(symTempTar.toByteArray()),
+                    symTempRoot.toFile(), SileoBootstrap::setPosixMode);
+            check("original".equals(new String(Files.readAllBytes(outsideFile), StandardCharsets.UTF_8)),
+                    "symlink .new temp file must not overwrite target");
+            check("safe".equals(new String(Files.readAllBytes(symTempRoot.resolve("evil")), StandardCharsets.UTF_8)),
+                    "regular file written cleanly inside root");
+
+            // Existing empty directory at .new temp path must fail instead of being silently deleted.
+            Path dirTempRoot = Files.createDirectory(tmp.resolve("dir-temp-root"));
+            ByteArrayOutputStream dirTempTar = new ByteArrayOutputStream();
+            writeTarEntry(dirTempTar, "keep.new/", 0755, (byte) '5', null, null);
+            writeTarEntry(dirTempTar, "keep", 0644, (byte) '0', null, "data".getBytes(StandardCharsets.UTF_8));
+            dirTempTar.write(new byte[1024]);
+            try {
+                SileoBootstrap.extractTar(new ByteArrayInputStream(dirTempTar.toByteArray()),
+                        dirTempRoot.toFile(), SileoBootstrap::setPosixMode);
+                throw new AssertionError("existing directory at .new temp path was overwritten");
+            } catch (IOException expected) { }
+            check(Files.isDirectory(dirTempRoot.resolve("keep.new"), LinkOption.NOFOLLOW_LINKS),
+                    "existing directory at .new temp path survived");
+
+            // Negative GNU base-256 entry size must throw IOException.
+            byte[] negHdr = new byte[512];
+            System.arraycopy("neg".getBytes(StandardCharsets.UTF_8), 0, negHdr, 0, 3);
+            for (int i = 124; i < 136; i++) negHdr[i] = (byte) 0xff;
+            negHdr[156] = '0';
+            ByteArrayOutputStream negTar = new ByteArrayOutputStream();
+            negTar.write(negHdr);
+            negTar.write(new byte[1024]);
+            try {
+                SileoBootstrap.extractTar(new ByteArrayInputStream(negTar.toByteArray()),
+                        Files.createDirectory(tmp.resolve("neg-tar-root")).toFile(),
+                        SileoBootstrap::setPosixMode);
+                throw new AssertionError("negative tar entry size accepted");
+            } catch (IOException expected) { }
+
+            // Entry with NUL byte in PAX path is skipped cleanly.
+            Path nulRoot = Files.createDirectory(tmp.resolve("nul-tar-root"));
+            ByteArrayOutputStream nulTar = new ByteArrayOutputStream();
+            writeTarEntry(nulTar, "Pax", 0644, (byte) 'x', null, pax("path=bad\0name"));
+            writeTarEntry(nulTar, "ignored", 0644, (byte) '0', null, new byte[]{1});
+            writeTarEntry(nulTar, "good", 0644, (byte) '0', null, new byte[]{5});
+            nulTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(nulTar.toByteArray()),
+                    nulRoot.toFile(), SileoBootstrap::setPosixMode);
+            check(!Files.exists(nulRoot.resolve("ignored")), "NUL entry skipped");
+            check(Arrays.equals(Files.readAllBytes(nulRoot.resolve("good")), new byte[]{5}),
+                    "entry after NUL path extracted");
+
             File root = tmp.resolve("root").toFile();
             SileoBootstrap.Archive apk1 = archive(buildSampleTar("v1"));
             SileoBootstrap.Archive apk2 = archive(buildSampleTar("v2-upgraded"));

@@ -170,6 +170,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int surfaceWidth, surfaceHeight;  // guarded by lock
     private int layoutWidth, layoutHeight;  // guarded by lock
     private boolean surfaceCleared;    // guarded by lock
+    private int settleFrames;          // guarded by lock; frames a resized surface is still redrawn on
     private boolean trackpadDrawn;     // guarded by lock
     private volatile boolean panelOn = true;
     private BootStats stats;
@@ -338,6 +339,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     };
     private boolean ticking;           // main thread: a frame callback is pending
+    // Before Android 14 the GPU's layer takes the scale of the surface's buffer (DisplayLink.surface).
+    private static final int SETTLE_FRAMES = Build.VERSION.SDK_INT < 34 ? 2 : 1;
+    private final Runnable settle = this::settleSurface;
+
     private final Choreographer.FrameCallback tick = nanos -> {
         ticking = false;
         draw();
@@ -676,6 +681,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             surfaceCleared = false;
             surfaceWidth = width;
             surfaceHeight = height;
+            settleFrames = hasExternal ? 0 : SETTLE_FRAMES;
             if (hasExternal) trackpadDrawn = false;
         }
         if (!hasExternal) {
@@ -683,13 +689,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             else layoutScreen(width, height);
         }
         draw();
-        // On the window-backed path the layer inherits the last posted buffer's crop.
-        // A failed or stale clear gets one more chance even without CPU frames.
-        boolean retry;
+        removeCallbacks(settle);
+        if (!hasExternal) postOnAnimation(settle);
+    }
+
+    /**
+     * Draws a resized surface again on the frames after the resize. The canvas reports the new size
+     * at once, but the buffer it is posted in can still have the previous one, and so can that of a
+     * second canvas in the same frame. Where the GPU's layer lies on the surface's window (before
+     * Android 14) it takes that buffer's scale and crop, and with no CPU frames nothing else would
+     * replace a stale one.
+     */
+    private void settleSurface() {
+        boolean more;
         synchronized (lock) {
-            retry = !watch && !mac && !surfaceCleared && frame == null && !failed && splashStart == 0;
+            if (!surfaceReady || settleFrames == 0) return;
+            more = --settleFrames > 0;
         }
-        if (retry) postOnAnimation(this::draw);
+        draw();
+        if (more) postOnAnimation(settle);
     }
 
     @Override
@@ -704,6 +722,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 surfaceReady = false;
                 surfaceWidth = surfaceHeight = 0;
+                settleFrames = 0;
                 surfaceCleared = false;
                 trackpadDrawn = false;
                 hasExternal = externalHolder != null;
@@ -1120,14 +1139,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         }
                     } finally {
                         int width = c.getWidth(), height = c.getHeight();
+                        boolean posted = true;
                         try {
                             target.unlockCanvasAndPost(c);
                         } catch (IllegalStateException | IllegalArgumentException ignored) {
-                            cleared = false;
+                            posted = false;
                         }
                         synchronized (lock) {
-                            surfaceCleared = cleared && (watch || mac || externalHolder != null
-                                    || (width == surfaceWidth && height == surfaceHeight));
+                            boolean sized = watch || mac || externalHolder != null
+                                    || (width == surfaceWidth && height == surfaceHeight);
+                            surfaceCleared = posted && cleared && sized && settleFrames == 0;
                         }
                     }
                 }

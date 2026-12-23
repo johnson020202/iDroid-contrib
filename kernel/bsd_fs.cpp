@@ -85,7 +85,7 @@ const Mount kMounts[] = {
 // named here is one the IOKit registry publishes: a guest that resolves each mount's device
 // by its BSD Name (as it does when it scans the volumes) finds nothing for a device the
 // registry does not have. The OS cryptex is a directory of the Preboot volume, so its mount
-// names that volume's device, which fwprep publishes as disk0s1s3.
+// names that volume's device, which fwprep publishes as disk1s3.
 constexpr char kMacPreboot[] = "/System/Volumes/Preboot";
 // Some Mac clients cache case sensitivity by fsid. This directory mount
 // has a separate identity, but no second block device. Use its backing
@@ -94,16 +94,16 @@ constexpr char kMacPreboot[] = "/System/Volumes/Preboot";
 // resolving nested file URLs (EIO in Launch Services).
 char g_fold_mount[1024];
 size_t g_fold_len;
-constexpr Mount kMacData = {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2",
+constexpr Mount kMacData = {"/System/Volumes/Data", "apfs", "/dev/disk1s2",
                             0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002};
 const Mount kMacMounts[] = {
-    {"/", "apfs", "/dev/disk0s1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
+    {"/", "apfs", "/dev/disk1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
     kMacData,
-    {kMacPreboot, "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
-    {"/System/Cryptexes/OS", "apfs", "/dev/disk0s1s3", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+    {kMacPreboot, "apfs", "/dev/disk1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
+    {"/System/Cryptexes/OS", "apfs", "/dev/disk1s3", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
     // fwprep's iSC container publishes this as a separate, writable APFS volume.
-    {"/System/Volumes/Hardware", "apfs", "/dev/disk0s2s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
+    {"/System/Volumes/Hardware", "apfs", "/dev/disk2s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
     // Last, omitted unless configured before the first guest process.
     {g_fold_mount, "apfs", g_fold_mount, kMacData.flags, 0x1000006},
 };
@@ -2566,9 +2566,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   int e;
   switch (n) {
     case B_statfs64: case B_fstatfs64: {
-      if (!vm::range_in_guest(a[1], 2168)) { *out = Sys::fail(d::EFAULT_); return true; }
       if (n == B_statfs64) {
-        if ((e = path::resolve(gstr(a[0]), true, hp, gpath))) { *out = Sys::fail(e); return true; }
+        char raw[kDarwinPathMax];
+        if ((e = copy_in_path(a[0], raw))) { *out = Sys::fail(e); return true; }
+        if ((e = path::resolve(raw, true, hp, gpath))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
       } else {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
@@ -2577,8 +2578,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       Mount m = mount_of(gpath);
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
         m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-      fill_statfs(m, hp, gp<uint8_t>(a[1]));
-      *out = Sys::ok();
+      uint8_t buf[2168];
+      fill_statfs(m, hp, buf);
+      *out = copy_out(a[1], buf, sizeof buf) ? Sys::ok() : Sys::fail(d::EFAULT_);
       return true;
     }
     case B_getfsstat64: {
@@ -2588,14 +2590,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (static_cast<int64_t>(a[1]) < 0) { *out = Sys::fail(d::EINVAL_); return true; }
       uint64_t cap = a[1] / 2168;
       int max = cap > static_cast<uint64_t>(n_mounts) ? n_mounts : static_cast<int>(cap);
-      if (max > 0 && !vm::range_in_guest(a[0], static_cast<uint64_t>(max) * 2168ull)) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
-      }
       int k = 0;
       for (; k < n_mounts && k < max; ++k) {
         path::resolve(ms[k].on, true, hp);
-        fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+        uint8_t buf[2168];
+        fill_statfs(ms[k], hp, buf);
+        if (static_cast<uint64_t>(k) > (UINT64_MAX - a[0]) / 2168 ||
+            !copy_out(a[0] + static_cast<uint64_t>(k) * 2168ull, buf, sizeof buf)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
@@ -2822,9 +2826,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         uint32_t len = (req >> 16) & 0x1FFF;
         ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
              static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
-        if ((req & 0x40000000u) && a[2] && len) {
-          if (!vm::range_in_guest(a[2], len)) { *out = Sys::fail(d::EFAULT_); return true; }
-          memset(gp<uint8_t>(a[2]), 0, len);
+        static constexpr uint8_t kZeros[8192]{};
+        if ((req & 0x40000000u) && a[2] && len && !copy_out(a[2], kZeros, len)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
         }
         *out = Sys::ok();
         return true;
@@ -2908,7 +2913,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
     // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
-    case B_fsync: case B_fsync_nocancel: {
+    // fdatasync asks for less than fsync and is answered the same way.
+    case B_fsync: case B_fsync_nocancel: case B_fdatasync: {
       struct stat st;
       if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
       else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
@@ -2963,20 +2969,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
-      if (nfds && !vm::range_in_guest(a[0], static_cast<uint64_t>(nfds) * sizeof(struct pollfd))) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
-      }
-      struct pollfd* gfds = gp<struct pollfd>(a[0]);
       struct pollfd stack_fds[64];
+      short stack_events[64];
       std::vector<struct pollfd> heap_fds;
+      std::vector<short> heap_events;
       struct pollfd* fds = stack_fds;
+      short* orig_events = stack_events;
       if (nfds > 64) {
         heap_fds.resize(nfds);
+        heap_events.resize(nfds);
         fds = heap_fds.data();
+        orig_events = heap_events.data();
       }
+      const size_t bytes = static_cast<size_t>(nfds) * sizeof(struct pollfd);
+      if (nfds > 0 && !copy_in(fds, a[0], bytes)) { *out = Sys::fail(d::EFAULT_); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
-        fds[i] = gfds[i];
+        orig_events[i] = fds[i].events;
         fds[i].events = static_cast<short>((fds[i].events & 0x3f) | ((fds[i].events & 0xc0) ? POLLIN : 0));
       }
       const int timeout = static_cast<int>(a[2]);
@@ -2988,12 +2996,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
         short ev = fds[i].revents & 0x3f;
-        if ((ev & POLLERR) && (gfds[i].events & (POLLIN | 0x40)) && icmp_poll_err_is_readable(fds[i].fd)) {
+        if ((ev & POLLERR) && (orig_events[i] & (POLLIN | 0x40)) && icmp_poll_err_is_readable(fds[i].fd)) {
           ev = static_cast<short>((ev & ~POLLERR) | POLLIN);
         }
-        if ((ev & POLLIN) && (gfds[i].events & 0x40)) ev |= 0x40;  // POLLRDNORM
-        gfds[i].revents = ev;
+        if ((ev & POLLIN) && (orig_events[i] & 0x40)) ev |= 0x40;  // POLLRDNORM
+        fds[i].events = orig_events[i];
+        fds[i].revents = ev;
       }
+      if (nfds > 0 && !copy_out(a[0], fds, bytes)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok(static_cast<uint64_t>(r));
       return true;
     }
@@ -3003,17 +3013,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int nd = static_cast<int>(a[0]);
       if (nd < 0 || nd > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       bool ps = n == B_pselect || n == B_pselect_nocancel;
-      const uint64_t set_bytes = (static_cast<uint64_t>(nd) + 7) / 8;
-      if (set_bytes) {
-        for (int k = 1; k <= 3; ++k) {
-          if (a[k] && !vm::range_in_guest(a[k], set_bytes)) {
-            *out = Sys::fail(d::EFAULT_);
-            return true;
+      const size_t set_bytes = nd > 0 ? (static_cast<size_t>(nd) + 31) / 32 * 4 : 0;
+      uint8_t set_buf[3][512];
+      uint8_t* sets[3] = {nullptr, nullptr, nullptr};
+      if (set_bytes > 0) {
+        for (int k = 0; k < 3; ++k) {
+          if (a[1 + k]) {
+            if (!copy_in(set_buf[k], a[1 + k], set_bytes)) { *out = Sys::fail(d::EFAULT_); return true; }
+            sets[k] = set_buf[k];
           }
         }
       }
-      uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
-                          a[3] ? gp<uint8_t>(a[3]) : nullptr};
       int timeout = -1;
       if (a[4]) {
         int64_t sec;
@@ -3064,12 +3074,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = poll(fds, nfds, timeout);
       }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      for (uint32_t i = 0; i < nfds; ++i) {
+        if (fds[i].revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
+      }
       for (int k = 0; k < 3; ++k)
-        if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
+        if (sets[k]) memset(sets[k], 0, set_bytes);
       int ready = 0;
       for (uint32_t i = 0; i < nfds; ++i) {
         auto& f = fds[i];
-        if (f.revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
         for (int k = 0; k < 3; ++k) {
           // An error or hangup makes the descriptor readable and writable, as select reports it.
           short hit = k == 2 ? POLLPRI : static_cast<short>(kEv[k] | POLLERR | POLLHUP);
@@ -3077,6 +3089,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
             sets[k][f.fd / 8] |= static_cast<uint8_t>(1u << (f.fd % 8));
             ++ready;
           }
+        }
+      }
+      for (int k = 0; k < 3; ++k) {
+        if (sets[k] && !copy_out(a[1 + k], sets[k], set_bytes)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
         }
       }
       *out = Sys::ok(static_cast<uint64_t>(ready));
@@ -3359,7 +3377,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
           memcpy(rec, &l32, 4);
-          memcpy(gp<uint8_t>(a[2] + used), rec, adv);
+          if (adv > UINT64_MAX - used || a[2] > UINT64_MAX - used || !copy_out(a[2] + used, rec, adv)) {
+            lseek(dfd, pos, SEEK_SET);
+            *out = count ? Sys::ok(count) : Sys::fail(d::EFAULT_);
+            return true;
+          }
           used += adv;
           ++count;
           pos = de->d_off;

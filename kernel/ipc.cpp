@@ -1578,16 +1578,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
               return 0x1000000c;  // MACH_SEND_INVALID_MEMORY
             }
             d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
-            constexpr size_t kCopyChunk = 1u << 30;  // stay below Linux MAX_RW_COUNT
-            bool copied = true;
-            for (size_t off = 0; off < sz; off += kCopyChunk) {
-              const size_t chunk = std::min<size_t>(sz - off, kCopyChunk);
-              if (!trap::copy_in(d.data + off, addr + off, chunk)) {
-                copied = false;
-                break;
-              }
-            }
-            if (!copied) {
+            if (!trap::copy_in(d.data, addr, sz)) {
               shm::free(d.data);
               d.data = nullptr;
               m->ndesc = i;

@@ -4263,8 +4263,10 @@ int main(int argc, char** argv) {
         uint32_t cnt = 1, info[10] = {};
         check(ipc::port_get_attributes(p, 1, reinterpret_cast<uint64_t>(info), kNoAcc) == 1,
               "port_get_attributes PROT_NONE count_ptr returns KERN_INVALID_ADDRESS");
-        check(ipc::port_get_attributes(p, 1, reinterpret_cast<uint64_t>(info), kRo) == 1,
-              "port_get_attributes PROT_READ count_ptr returns KERN_INVALID_ADDRESS");
+        memset(rw + 64, 0, 40);
+        check(ipc::port_get_attributes(p, 1, kRw + 64, kRo) == 1 &&
+                  *reinterpret_cast<uint32_t*>(rw + 64) == 8,
+              "port_get_attributes PROT_READ count_ptr returns KERN_INVALID_ADDRESS after writing info");
         memcpy(rw, &cnt, 4);
         check(ipc::port_get_attributes(p, 1, kRo, kRw) == 1,
               "port_get_attributes PROT_READ info returns KERN_INVALID_ADDRESS");

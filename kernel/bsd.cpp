@@ -3618,7 +3618,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_minherit: return Sys::ok();
     case B_mlock: case B_munlock: return Sys::ok();
-    case B_msync: return host(msync(reinterpret_cast<void*>(a[0]), a[1], MS_SYNC));
+    case B_msync: case B_msync_nocancel: {
+      // <sys/mman.h>'s flags, whose values are not Linux's. As XNU: the address is on a page,
+      // the length is not nothing, and every page of the range is mapped (ENOMEM). The call
+      // waits for the data unless it says MS_ASYNC, or only kills or deactivates pages.
+      constexpr uint64_t kAsync = 0x1, kKillPages = 0x4, kDeactivate = 0x8, kSync = 0x10;
+      uint64_t addr = a[0], len = vm::round_up(a[1]), flags = a[2];
+      if (!a[1] || (addr & (vm::kPage - 1)) || len < a[1] || addr + len < addr ||
+          (flags & (kSync | kAsync)) == (kSync | kAsync))
+        return Sys::fail(d::EINVAL_);
+      // The host has the whole of the guest's space reserved, so it knows no hole.
+      if (!vm::range_in_guest(addr, len)) return Sys::fail(d::ENOMEM_);
+      for (uint64_t page = addr; page < addr + len; page += vm::kPage)
+        if (!memobj::remote_pending(page) && vm::page_free_unlocked(page)) return Sys::fail(d::ENOMEM_);
+      int how = flags & (kAsync | kKillPages | kDeactivate) ? MS_ASYNC : MS_SYNC;
+      return host(msync(reinterpret_cast<void*>(addr), len, how));
+    }
 
     case B_semget: return sysv_sem::get(a[0], a[1], a[2]);
     case B_semctl: return sysv_sem::control(a[0], a[1], a[2], a[3]);

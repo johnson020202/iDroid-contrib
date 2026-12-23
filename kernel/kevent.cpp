@@ -1683,17 +1683,21 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         // Drain-locked by a thread (a sync owner): no servicer meanwhile, as in XNU. The
         // request stays pending and is looked at again on the workloop's next change.
         uint64_t cur = 0;
-        if (trap::copy_in(&cur, k.kev.ext[1], 8)) {
-          uint32_t lock_owner = static_cast<uint32_t>(cur) & ~3u;
-          // A preceding Mach receive can drop g_lock and let another workloop
-          // collect. Only this queue's servicer can already own its drain lock.
-          if (lock_owner && (lock_owner | 3u) != g_kqs[k.kq].servicer) {
-            k.active = true;  // looked at again when the workloop changes (the unlock pokes it)
-            sync_active(i);
-            ILOG(kTrap, "  wl thread request %#llx held: queue owned by %#x", (unsigned long long)k.kev.ident,
-                 lock_owner | 3u);
-            return false;
-          }
+        if (!trap::copy_in(&cur, k.kev.ext[1], 8)) {
+          active_list_remove(i);
+          ILOG(kTrap, "  wl thread request %#llx unreadable owner at delivery: parked",
+               (unsigned long long)k.kev.ident);
+          return false;
+        }
+        uint32_t lock_owner = static_cast<uint32_t>(cur) & ~3u;
+        // A preceding Mach receive can drop g_lock and let another workloop
+        // collect. Only this queue's servicer can already own its drain lock.
+        if (lock_owner && (lock_owner | 3u) != g_kqs[k.kq].servicer) {
+          k.active = true;  // looked at again when the workloop changes (the unlock pokes it)
+          sync_active(i);
+          ILOG(kTrap, "  wl thread request %#llx held: queue owned by %#x", (unsigned long long)k.kev.ident,
+               lock_owner | 3u);
+          return false;
         }
       }
       break;
@@ -1922,17 +1926,23 @@ bool store_guest(uint64_t addr, int which, const Kev& k) {
   return trap::copy_out(addr, p, stride(which));
 }
 
-bool stage_changes(uint64_t addr, int nchanges, int which, std::vector<Kev>& out) {
+constexpr int kStageChunk = 64;
+
+bool stage_changes_chunk(uint64_t addr, int base, int count, int which, std::vector<Kev>& out) {
   out.clear();
-  if (nchanges <= 0) return true;
+  if (count <= 0) return true;
   const uint64_t step = stride(which);
-  if (!addr || static_cast<uint64_t>(nchanges) > UINT64_MAX / step) return false;
-  const uint64_t total_bytes = static_cast<uint64_t>(nchanges) * step;
-  if (addr > UINT64_MAX - total_bytes) return false;
-  out.reserve(std::min<size_t>(static_cast<size_t>(nchanges), 256));
-  for (int i = 0; i < nchanges; ++i) {
+  if (!addr || static_cast<uint64_t>(base) > UINT64_MAX / step) return false;
+  const uint64_t start_off = static_cast<uint64_t>(base) * step;
+  if (addr > UINT64_MAX - start_off) return false;
+  const uint64_t start_addr = addr + start_off;
+  if (static_cast<uint64_t>(count) > UINT64_MAX / step) return false;
+  const uint64_t total_bytes = static_cast<uint64_t>(count) * step;
+  if (start_addr > UINT64_MAX - total_bytes) return false;
+  out.reserve(static_cast<size_t>(count));
+  for (int i = 0; i < count; ++i) {
     Kev k{};
-    if (!load_guest(addr + static_cast<uint64_t>(i) * step, which, &k)) {
+    if (!load_guest(start_addr + static_cast<uint64_t>(i) * step, which, &k)) {
       out.clear();
       return false;
     }
@@ -2178,12 +2188,10 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
     if (!load_guest(addr, 374, &ch)) {
       ILOG(kMissing, "workloop %#llx change %d: EFAULT at %#llx", (unsigned long long)id, i,
            (unsigned long long)addr);
-      if (nerr < 16) {
-        Kev err_ev{};
-        err_ev.flags = EV_ERROR;
-        err_ev.data = d::EFAULT_;
-        errs[nerr++] = err_ev;
-      }
+      Kev err_ev{};
+      err_ev.flags = EV_ERROR;
+      err_ev.data = d::EFAULT_;
+      errs[nerr < 16 ? nerr++ : 15] = err_ev;
       break;
     }
     int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch);
@@ -2637,13 +2645,18 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   std::vector<Kev> out_evs;
   if (which == 375) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
-    if (!stage_changes(a[1], nchanges, 374, staged)) return trap::Sys::fail(d::EFAULT_);
     int err_ret = 0;
-    {
+    bool faulted = false;
+    for (int base = 0; base < nchanges && !err_ret; base += kStageChunk) {
+      const int batch = std::min(nchanges - base, kStageChunk);
+      if (!stage_changes_chunk(a[1], base, batch, 374, staged)) {
+        faulted = true;
+        break;
+      }
       KevHold h;
       int wkq = find_workloop(a[0], true);
       if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
-      for (int i = 0; i < nchanges; ++i) {
+      for (int i = 0; i < batch; ++i) {
         Kev ch = staged[static_cast<size_t>(i)];
         int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(wkq, ch) : apply(wkq, ch);
         if (err) {
@@ -2661,6 +2674,7 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
         }
       }
     }
+    if (faulted) return trap::Sys::fail(d::EFAULT_);
     for (size_t i = 0; i < out_evs.size(); ++i) {
       if (!store_guest(a[3] + i * 72, 374, out_evs[i])) return trap::Sys::fail(d::EFAULT_);
     }
@@ -2668,37 +2682,32 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     return trap::Sys::ok(static_cast<uint64_t>(out_evs.size()));
   }
   const bool use_workq = (flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER)) != 0;
-  int pinned_kq = -1;
-  if (!use_workq) {
-    KevHold h;
-    pinned_kq = kq_from_fd(static_cast<int>(a[0]));
-    if (pinned_kq < 0) return trap::Sys::fail(d::EBADF_);
-    ++g_kqs[pinned_kq].active_refs;
-  }
-  if (!stage_changes(a[1], nchanges, which, staged)) {
-    if (pinned_kq >= 0) {
-      KevHold h;
-      --g_kqs[pinned_kq].active_refs;
-      try_reclaim_closed_kq(pinned_kq);
-    }
-    return trap::Sys::fail(d::EFAULT_);
-  }
-  int kq;
-  int change_error = 0;
-  bool closed = false;
+  int kq = -1;
   bool is_workq = false;
-  bool done_now = false;
   {
     KevHold h;
     start_threads();
-    if (use_workq) {
-      kq = workq_kq();
-      ++g_kqs[kq].active_refs;
-    } else {
-      kq = pinned_kq;
-    }
+    kq = use_workq ? workq_kq() : kq_from_fd(static_cast<int>(a[0]));
+    if (kq < 0) return trap::Sys::fail(d::EBADF_);
     is_workq = g_kqs[kq].workq;
-    for (int i = 0; i < nchanges; ++i) {
+    ++g_kqs[kq].active_refs;
+  }
+  auto release_active = [&] {
+    KevHold h;
+    --g_kqs[kq].active_refs;
+    try_reclaim_closed_kq(kq);
+  };
+  int change_error = 0;
+  bool closed = false;
+  bool done_now = false;
+  for (int base = 0; base < nchanges && !closed && !change_error; base += kStageChunk) {
+    const int batch = std::min(nchanges - base, kStageChunk);
+    if (!stage_changes_chunk(a[1], base, batch, which, staged)) {
+      release_active();
+      return trap::Sys::fail(d::EFAULT_);
+    }
+    KevHold h;
+    for (int i = 0; i < batch; ++i) {
       if (!is_workq && g_kqs[kq].fd == -2) {
         closed = true;
         break;
@@ -2720,6 +2729,9 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
+  }
+  {
+    KevHold h;
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
     done_now = closed || !out_evs.empty() || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
     if (done_now) {
@@ -2736,12 +2748,6 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     if (closed && out_evs.empty()) return trap::Sys::fail(d::EBADF_);
     return trap::Sys::ok(static_cast<uint64_t>(out_evs.size()));
   }
-
-  auto release_active = [&] {
-    KevHold h;
-    --g_kqs[kq].active_refs;
-    try_reclaim_closed_kq(kq);
-  };
 
   // Wait for events.
   int64_t timeout_ns = -1;
@@ -2873,12 +2879,10 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
     const uint64_t addr = changes + static_cast<uint64_t>(i) * 72;
     if (!load_guest(addr, 374, &ch)) {
       ILOG(kMissing, "workq kevent change %d: EFAULT at %#llx", i, (unsigned long long)addr);
-      if (nerr < 16) {
-        Kev err_ev{};
-        err_ev.flags = EV_ERROR;
-        err_ev.data = d::EFAULT_;
-        evs[nerr++] = err_ev;
-      }
+      Kev err_ev{};
+      err_ev.flags = EV_ERROR;
+      err_ev.data = d::EFAULT_;
+      evs[nerr < 16 ? nerr++ : 15] = err_ev;
       break;
     }
     int err = apply(kq, ch);

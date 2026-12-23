@@ -421,6 +421,17 @@ void apply_darwin_mask_to_sigset(uint32_t dmask, sigset_t* set) {
   }
 }
 
+namespace {
+
+// Reads guest memory that may not be mapped: false where any of it is not.
+bool read_guest(uint64_t addr, void* out, size_t n) {
+  iovec local = {out, n}, remote = {reinterpret_cast<void*>(addr), n};
+  return process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) ==
+         static_cast<ssize_t>(n);
+}
+
+}  // namespace
+
 bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const GuestSigAction& act,
                                 const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask,
                                 bool from_host_signal) {
@@ -430,13 +441,14 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   bool use_alt = false;
   if ((act.flags & kDarwinSaOnstack) && th && !(th->altstack_flags & kDarwinSsDisable) &&
       !th->on_altstack && th->altstack_sp && th->altstack_size >= sizeof(DarwinSigFrame) + 128) {
+    if (th->altstack_sp > UINT64_MAX - th->altstack_size) trap::guest_crashed(SIGILL);
     frame_sp = (th->altstack_sp + th->altstack_size - sizeof(DarwinSigFrame)) & ~15ull;
     use_alt = true;
   } else {
-    if (m.sp < sizeof(DarwinSigFrame) + 128) return false;
+    if (m.sp < sizeof(DarwinSigFrame) + 128) trap::guest_crashed(SIGILL);
     frame_sp = (m.sp - 128 - sizeof(DarwinSigFrame)) & ~15ull;
   }
-  if (!vm::range_in_guest(frame_sp, sizeof(DarwinSigFrame))) return false;
+  if (!vm::range_in_guest(frame_sp, sizeof(DarwinSigFrame))) trap::guest_crashed(SIGILL);
 
   DarwinSigFrame frame{};
   frame.si.signo = dsig;
@@ -484,7 +496,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     frame.mc.ns.fpcr = fp->fpcr;
   }
 
-  memcpy(reinterpret_cast<void*>(frame_sp), &frame, sizeof frame);
+  if (!trap::copy_out(frame_sp, &frame, sizeof frame)) trap::guest_crashed(SIGILL);
 
   uint32_t new_dmask = saved_dmask | act.mask;
   if (!(act.flags & kDarwinSaNodefer)) new_dmask |= 1u << (dsig - 1);
@@ -1242,22 +1254,16 @@ bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void
 
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
-  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
-    if (next <= fp) break;
-    fp = next;
+  for (int i = 0; i < 32 && (fp & 7) == 0 && vm::range_in_guest(fp, 16); ++i) {
+    uint64_t pair[2];
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    logf("  frame %2d %#llx", i, (unsigned long long)(pair[1] & 0x0000007FFFFFFFFFull));
+    if (pair[0] <= fp) break;
+    fp = pair[0];
   }
 }
 
 namespace {
-
-// Reads guest memory that may not be mapped: false where any of it is not.
-bool read_guest(uint64_t addr, void* out, size_t n) {
-  iovec local = {out, n}, remote = {reinterpret_cast<void*>(addr), n};
-  return process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) ==
-         static_cast<ssize_t>(n);
-}
 
 // A C string of the guest's, for the log: up to cap - 1 bytes, as far as it can be read.
 void read_guest_string(uint64_t addr, char* out, size_t cap) {
@@ -1511,7 +1517,7 @@ void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
   int naddrs = 0;
   addrs[naddrs++] = pc & 0x0000007FFFFFFFFFull;
   addrs[naddrs++] = lr & 0x0000007FFFFFFFFFull;
-  for (int i = 0; i < 64 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+  for (int i = 0; i < 64 && (fp & 7) == 0 && vm::range_in_guest(fp, sizeof(uint64_t) * 2); ++i) {
     uint64_t pair[2] = {};
     if (!read_guest(fp, pair, sizeof pair)) break;
     addrs[naddrs++] = pair[1] & 0x0000007FFFFFFFFFull;
@@ -1690,7 +1696,7 @@ bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
   const uint64_t pc = uc->uc_mcontext.pc;
   if ((pc & 3) || !vm::range_in_guest(pc, 4)) return false;
   uint32_t insn = 0;
-  memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+  if (!read_guest(pc, &insn, sizeof insn)) return false;
   const bool is_mem = (insn & 0x0a000000u) == 0x08000000u ||
                       (insn & 0x3b000000u) == 0x39000000u ||
                       (insn & 0x3a000000u) == 0x28000000u;
@@ -1707,7 +1713,7 @@ bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
   for (uint32_t k = 1; k <= 6; ++k) {
     if (pc < vm::kGuestLo + 4ull * k || !vm::range_in_guest(pc - 4ull * k, 4)) break;
     uint32_t prev = 0;
-    memcpy(&prev, reinterpret_cast<void*>(pc - 4ull * k), 4);
+    if (!read_guest(pc - 4ull * k, &prev, sizeof prev)) break;
     if ((prev & 0x7c000000u) == 0x14000000u || (prev & 0xfe000000u) == 0x54000000u ||
         (prev & 0x7e000000u) == 0x34000000u || (prev & 0x7e000000u) == 0x36000000u ||
         (prev & 0xfe1ffc1fu) == 0xd61f0000u) {

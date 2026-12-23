@@ -682,9 +682,9 @@ int copy_in_strings(uint64_t arr, char*** out, const char* const* extra = nullpt
           return d::EFAULT_;
         }
         if (void* nul = memchr(s.data() + old, 0, chunk)) {
-          const size_t len = static_cast<size_t>(static_cast<const char*>(nul) - s.data());
-          s.resize(len);
-          total += len + 1;
+          const size_t piece = static_cast<size_t>(static_cast<const char*>(nul) - (s.data() + old));
+          s.resize(old + piece);
+          total += piece + 1;
           break;
         }
         total += chunk;
@@ -2776,6 +2776,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     } else if (spa.type == 4) ipc::registered_set(slot, spa.which, spa.port);     // PSPA_REGISTERED_PORTS
     else ILOG(kMissing, "posix_spawn port action type %d", spa.type);
   }
+  std::vector<SpawnPortAction>().swap(staged_pa);
 
   auto finish = [&](trap::Sys result) { return result; };
   pid_t host = setexec ? 0 : fork_guest();
@@ -3856,9 +3857,8 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
               if (wait4_out->status_addr && !trap::copy_out(wait4_out->status_addr, &probe_st, 4))
                 return trap::Sys::fail(d::EFAULT_);
               if (wait4_out->rusage_addr) {
-                uint8_t ru_probe[144];
-                if (!trap::copy_in(ru_probe, wait4_out->rusage_addr, sizeof ru_probe) ||
-                    !trap::copy_out(wait4_out->rusage_addr, ru_probe, sizeof ru_probe))
+                uint8_t ru_probe[144] = {};
+                if (!trap::copy_out(wait4_out->rusage_addr, ru_probe, sizeof ru_probe))
                   return trap::Sys::fail(d::EFAULT_);
               }
             }

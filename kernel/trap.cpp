@@ -32,7 +32,7 @@ void log_frames(int tid, const ucontext_t* uc) {
   uint64_t fp = uc->uc_mcontext.regs[29];
   for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
-    memcpy(f, reinterpret_cast<void*>(fp), 16);
+    if (!copy_in(f, fp, sizeof f)) break;
     if (f[1] == 0) break;
     int wrote = snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
     if (wrote < 0) break;

@@ -4206,7 +4206,7 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
   uint32_t size;
   memcpy(&addr, rq.body + 4, 8);
   memcpy(&size, rq.body + 4 + 12, 4);
-  if (!size || size > 65536 || !vm::range_in_guest(addr, size)) return;
+  if (!size || size > (1u << 20) || !vm::range_in_guest(addr, size)) return;
   std::string raw(size, '\0');
   Value v;
   if (!trap::copy_in(raw.data(), addr, size) || !parse_matching(raw, &v))

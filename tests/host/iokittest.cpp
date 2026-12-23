@@ -3976,10 +3976,26 @@ auto test_compass_motion = []() {
 
         expect("restore noacc to PROT_READ|PROT_WRITE for control", mprotect(noacc, pg, PROT_READ | PROT_WRITE), 0);
         std::string rep2889, rep2888;
+        memset(noacc, 0xaa, pg);
         expect("2889 writable succeeds",
                ask(2889, static_cast<uint32_t>(disk_node), make_2889(kNoAcc, pg), &rep2889), 0);
+        {
+          uint64_t written = 0;
+          if (rep2889.size() >= 8) memcpy(&written, rep2889.data(), 8);
+          expect("2889 wrote non-empty bytes", written > 0 && written <= pg ? 1 : 0, 1);
+          expect("2889 destination no longer sentinel",
+                 written > 0 && noacc[0] != 0xaa ? 1 : 0, 1);
+        }
+        memset(noacc, 0x55, pg);
         expect("2888 writable succeeds",
                ask(2888, static_cast<uint32_t>(disk_node), make_2888(kNoAcc, pg), &rep2888), 0);
+        {
+          uint64_t written = 0;
+          if (rep2888.size() >= 8) memcpy(&written, rep2888.data(), 8);
+          expect("2888 wrote non-empty bytes", written > 0 && written <= pg ? 1 : 0, 1);
+          expect("2888 destination no longer sentinel",
+                 written > 0 && noacc[0] != 0x55 ? 1 : 0, 1);
+        }
         expect("re-protect noacc PROT_NONE", mprotect(noacc, pg, PROT_NONE), 0);
       }
 

@@ -511,10 +511,10 @@ final class CameraLink implements Closeable {
             if (ultra != null) {
                 float[] uApertures = ultra.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
                 SizeF uPhysical = ultra.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-                Size uPixels = ultra.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
                 Float uFocus = ultra.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-                if (uPhysical != null && uPixels != null && uPixels.getWidth() > 0)
-                    wide.put("PixelSize", 1000.0 * uPhysical.getWidth() / uPixels.getWidth());
+                double uPixelSize = uPhysical == null ? 0.0 : CameraLensGeometry.effectivePixelSizeUm(
+                        uPhysical.getWidth(), uPhysical.getHeight(), still.getWidth(), still.getHeight());
+                if (uPixelSize > 0.0) wide.put("PixelSize", uPixelSize);
                 if (uApertures != null && uApertures.length > 0) wide.put("LensFNumber", uApertures[0]);
                 if (uFocus != null) wide.put("hasAutoFocus", uFocus > 0);
             }
@@ -531,9 +531,9 @@ final class CameraLink implements Closeable {
         float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
         SizeF physical = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-        Size pixels = info.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
-        if (physical != null && pixels != null && pixels.getWidth() > 0)
-            lens.put("PixelSize", 1000.0 * physical.getWidth() / pixels.getWidth());
+        double pixelSize = physical == null ? 0.0 : CameraLensGeometry.effectivePixelSizeUm(
+                physical.getWidth(), physical.getHeight(), still.getWidth(), still.getHeight());
+        if (pixelSize > 0.0) lens.put("PixelSize", pixelSize);
         if (focal != null && focal.length > 0) lens.put("FocalLength", focal[0]);
         if (apertures != null && apertures.length > 0) lens.put("LensFNumber", apertures[0]);
         Float focus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);

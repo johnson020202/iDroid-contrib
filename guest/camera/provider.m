@@ -834,7 +834,28 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
   return outputs;
 }
 
-static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
+static void camera_set_stream_runtime(CFStringRef port,
+                                      int preview_w, int preview_h,
+                                      int still_w, int still_h,
+                                      double active_focal_mm,
+                                      double active_phys_w_mm,
+                                      double active_phys_h_mm,
+                                      bool active_phys_oriented);
+static void camera_clear_stream_runtime(CFStringRef port);
+
+static const char *camera_cal_device_path(const char *device) {
+  if (!device) return NULL;
+  if (!strcmp(device, "/dev/idroid-camera-stream"))
+    return "/dev/idroid-camera-stream-cal";
+  if (!strcmp(device, "/dev/idroid-camera-ultrawide-stream"))
+    return "/dev/idroid-camera-ultrawide-stream-cal";
+  if (!strcmp(device, "/dev/idroid-camera-front-stream"))
+    return "/dev/idroid-camera-front-stream-cal";
+  return NULL;
+}
+
+static void pump_stream(CFTypeRef stream, int fd, uint64_t session,
+                        CFStringRef port, bool hasCal) {
   NSArray *outputs = nil;
   struct NV12Scratch scratch = {0};
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
@@ -855,8 +876,15 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       en = send(fd, &enableMeta, 1, MSG_DONTWAIT);
     } while (en < 0 && errno == EINTR);
   }
-  if (active && read_all(fd, sizes, sizeof(sizes)) &&
-      supported_size(sizes[0]) && supported_size(sizes[1])) {
+  float cal[3] = {0.0f, 0.0f, 0.0f};
+  bool headerOk = active && read_all(fd, sizes, sizeof(sizes)) &&
+                  supported_size(sizes[0]) && supported_size(sizes[1]);
+  if (headerOk && hasCal && !read_all(fd, cal, sizeof(cal)))
+    headerOk = false;
+  if (headerOk) {
+    camera_set_stream_runtime(port, (int)sizes[0].width, (int)sizes[0].height,
+                              (int)sizes[1].width, (int)sizes[1].height,
+                              cal[0], cal[1], cal[2], hasCal);
     pthread_mutex_lock(&state->lock);
     struct SceneMeta sceneMeta = state->sceneMeta;
     pthread_mutex_unlock(&state->lock);
@@ -976,6 +1004,9 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
                                 (CFTypeRef)metadata,
                                 kCVAttachmentMode_ShouldPropagate);
+          CVBufferSetAttachment(pixel, CFSTR("iDroidCameraSourceTag"),
+                                (CFTypeRef) @(tag),
+                                kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
           if (output == outputs.firstObject)
             count++;
@@ -991,6 +1022,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       }
     }
   }
+  if (headerOk)
+    camera_clear_stream_runtime(port);
   [outputs release];
   free(scratch.bytes);
   free(buf);
@@ -1011,6 +1044,10 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   if (staleControl >= 0) close(staleControl);
   fprintf(stderr, "camera-provider stopped after %d frames\n", count);
   CFRelease(stream);
+}
+
+static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
+  pump_stream(stream, fd, session, port, false);
 }
 static int start_stream(CFTypeRef stream) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
@@ -1040,7 +1077,14 @@ static int start_stream(CFTypeRef stream) {
   uint64_t expectedSession = state->session;
   pthread_mutex_unlock(&state->lock);
 
-  int fd = open(device, O_RDWR | O_CLOEXEC);
+  bool hasCal = false;
+  const char *calDevice = camera_cal_device_path(device);
+  int fd = calDevice ? open(calDevice, O_RDWR | O_CLOEXEC) : -1;
+  if (fd >= 0) {
+    hasCal = true;
+  } else {
+    fd = open(device, O_RDWR | O_CLOEXEC);
+  }
   if (fd < 0) {
     perror("camera-provider open");
     return -12780;
@@ -1084,7 +1128,7 @@ static int start_stream(CFTypeRef stream) {
   pthread_mutex_unlock(&state->lock);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
                  ^{
-                   pump(stream, fd, session, port);
+                   pump_stream(stream, fd, session, port, hasCal);
                  });
   return 0;
 }
@@ -1149,6 +1193,220 @@ static const struct Base dev_base = {.version = 1,
                                      .invalidate = stop,
                                      .finalize = dispose};
 static const struct Table dev_table = {NULL, &dev_base, device_methods};
+#define MAX_CAMERA_CALIBRATIONS 8
+
+struct CameraCalibration {
+  CFStringRef port;
+  int sensor_w;
+  int sensor_h;
+  double focal_mm;
+  double pixel_size_um;
+  int preview_w;
+  int preview_h;
+  int active_still_w;
+  int active_still_h;
+  double active_focal_mm;
+  double active_phys_w_mm;
+  double active_phys_h_mm;
+  bool active_phys_oriented;
+};
+
+static pthread_mutex_t g_cal_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct CameraCalibration g_calibrations[MAX_CAMERA_CALIBRATIONS];
+static size_t g_calibration_count = 0;
+
+static bool camera_compute_intrinsics_phys(double focal_mm,
+                                           double phys_w_mm, double phys_h_mm,
+                                           bool phys_oriented,
+                                           int src_w, int src_h,
+                                           size_t out_w, size_t out_h,
+                                           simd_float3x3 *out) {
+  if (!out || !(focal_mm > 0.0) || !(phys_w_mm > 0.0) || !(phys_h_mm > 0.0) ||
+      !isfinite(focal_mm) || !isfinite(phys_w_mm) || !isfinite(phys_h_mm) ||
+      out_w == 0 || out_h == 0)
+    return false;
+  double phys_w = phys_w_mm;
+  double phys_h = phys_h_mm;
+  if (src_w > 0 && src_h > 0) {
+    // Only auto-align orientation for unoriented plist fallbacks. Calibrated
+    // -cal headers already transmit physical dimensions in the wire-frame axes,
+    // distinguishing hardware SCALER_ROTATE_AND_CROP_90/270 from software rotation.
+    if (!phys_oriented &&
+        ((phys_w > phys_h && src_w < src_h) ||
+         (phys_w < phys_h && src_w > src_h))) {
+      double tmp = phys_w;
+      phys_w = phys_h;
+      phys_h = tmp;
+    }
+    double src_scale = fmax((double)src_w / phys_w, (double)src_h / phys_h);
+    phys_w = (double)src_w / src_scale;
+    phys_h = (double)src_h / src_scale;
+  }
+  // Stage 2: match fill_nv12's center crop from the stream frame to out_w x out_h.
+  double px_per_mm = fmax((double)out_w / phys_w, (double)out_h / phys_h);
+  double f = focal_mm * px_per_mm;
+  if (!(f > 0.0) || !isfinite(f)) return false;
+  memset(out, 0, sizeof(*out));
+  out->columns[0].x = (float)f;
+  out->columns[1].y = (float)f;
+  out->columns[2].x = (float)out_w * 0.5f;
+  out->columns[2].y = (float)out_h * 0.5f;
+  out->columns[2].z = 1.0f;
+  return true;
+}
+
+static bool camera_compute_intrinsics(double focal_mm, double pixel_size_um,
+                                      int sensor_w, int sensor_h,
+                                      int preview_w, int preview_h,
+                                      size_t out_w, size_t out_h,
+                                      simd_float3x3 *out) {
+  if (!(pixel_size_um > 0.0) || !isfinite(pixel_size_um) ||
+      sensor_w <= 0 || sensor_h <= 0)
+    return false;
+  double phys_w = (double)sensor_w * (pixel_size_um * 1e-3);
+  double phys_h = (double)sensor_h * (pixel_size_um * 1e-3);
+  return camera_compute_intrinsics_phys(focal_mm, phys_w, phys_h, false,
+                                        preview_w, preview_h, out_w, out_h, out);
+}
+
+static void camera_set_stream_runtime(CFStringRef port,
+                                      int preview_w, int preview_h,
+                                      int still_w, int still_h,
+                                      double active_focal_mm,
+                                      double active_phys_w_mm,
+                                      double active_phys_h_mm,
+                                      bool active_phys_oriented) {
+  if (!port) return;
+  bool valid_active = active_focal_mm > 0.0 && active_phys_w_mm > 0.0 &&
+                      active_phys_h_mm > 0.0 && isfinite(active_focal_mm) &&
+                      isfinite(active_phys_w_mm) && isfinite(active_phys_h_mm);
+  pthread_mutex_lock(&g_cal_lock);
+  struct CameraCalibration *c = NULL;
+  for (size_t i = 0; i < g_calibration_count; ++i) {
+    if (CFEqual(g_calibrations[i].port, port)) {
+      c = &g_calibrations[i];
+      break;
+    }
+  }
+  if (!c && g_calibration_count < MAX_CAMERA_CALIBRATIONS) {
+    c = &g_calibrations[g_calibration_count++];
+    c->port = CFStringCreateCopy(NULL, port);
+  }
+  if (c) {
+    c->preview_w = preview_w > 0 ? preview_w : 0;
+    c->preview_h = preview_h > 0 ? preview_h : 0;
+    c->active_still_w = still_w > 0 ? still_w : 0;
+    c->active_still_h = still_h > 0 ? still_h : 0;
+    c->active_focal_mm = valid_active ? active_focal_mm : 0.0;
+    c->active_phys_w_mm = valid_active ? active_phys_w_mm : 0.0;
+    c->active_phys_h_mm = valid_active ? active_phys_h_mm : 0.0;
+    c->active_phys_oriented = valid_active && active_phys_oriented;
+  }
+  pthread_mutex_unlock(&g_cal_lock);
+}
+
+static void camera_clear_stream_runtime(CFStringRef port) {
+  if (!port) return;
+  pthread_mutex_lock(&g_cal_lock);
+  for (size_t i = 0; i < g_calibration_count; ++i) {
+    if (CFEqual(g_calibrations[i].port, port)) {
+      g_calibrations[i].preview_w = 0;
+      g_calibrations[i].preview_h = 0;
+      g_calibrations[i].active_still_w = 0;
+      g_calibrations[i].active_still_h = 0;
+      g_calibrations[i].active_focal_mm = 0.0;
+      g_calibrations[i].active_phys_w_mm = 0.0;
+      g_calibrations[i].active_phys_h_mm = 0.0;
+      g_calibrations[i].active_phys_oriented = false;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_cal_lock);
+}
+
+static void camera_record_calibration(CFStringRef port, int sensor_w, int sensor_h,
+                                      NSDictionary *props) {
+  if (!port || sensor_w <= 0 || sensor_h <= 0 || !props) return;
+  id focalObj = props[@"FocalLength"];
+  id pixelObj = props[@"PixelSize"];
+  if (![focalObj isKindOfClass:[NSNumber class]] ||
+      ![pixelObj isKindOfClass:[NSNumber class]])
+    return;
+  double focal_mm = [focalObj doubleValue];
+  double pixel_size_um = [pixelObj doubleValue];
+  if (!(focal_mm > 0.0) || !(pixel_size_um > 0.0) ||
+      !isfinite(focal_mm) || !isfinite(pixel_size_um))
+    return;
+  pthread_mutex_lock(&g_cal_lock);
+  for (size_t i = 0; i < g_calibration_count; ++i) {
+    if (CFEqual(g_calibrations[i].port, port)) {
+      g_calibrations[i].sensor_w = sensor_w;
+      g_calibrations[i].sensor_h = sensor_h;
+      g_calibrations[i].focal_mm = focal_mm;
+      g_calibrations[i].pixel_size_um = pixel_size_um;
+      pthread_mutex_unlock(&g_cal_lock);
+      return;
+    }
+  }
+  if (g_calibration_count < MAX_CAMERA_CALIBRATIONS) {
+    struct CameraCalibration *c = &g_calibrations[g_calibration_count++];
+    c->port = CFStringCreateCopy(NULL, port);
+    c->sensor_w = sensor_w;
+    c->sensor_h = sensor_h;
+    c->focal_mm = focal_mm;
+    c->pixel_size_um = pixel_size_um;
+  }
+  pthread_mutex_unlock(&g_cal_lock);
+}
+
+bool camera_stream_intrinsics_for_source(CFStringRef port, int source_tag,
+                                         size_t width, size_t height,
+                                         simd_float3x3 *out) {
+  if (!port || !out) return false;
+  bool found = false;
+  double focal_mm = 0.0, phys_w_mm = 0.0, phys_h_mm = 0.0;
+  bool phys_oriented = false;
+  int src_w = 0, src_h = 0;
+  pthread_mutex_lock(&g_cal_lock);
+  for (size_t i = 0; i < g_calibration_count; ++i) {
+    if (CFEqual(g_calibrations[i].port, port)) {
+      const struct CameraCalibration *c = &g_calibrations[i];
+      bool use_active = c->active_focal_mm > 0.0 && c->active_phys_w_mm > 0.0 &&
+                        c->active_phys_h_mm > 0.0 && isfinite(c->active_focal_mm) &&
+                        isfinite(c->active_phys_w_mm) && isfinite(c->active_phys_h_mm);
+      if (use_active) {
+        focal_mm = c->active_focal_mm;
+        phys_w_mm = c->active_phys_w_mm;
+        phys_h_mm = c->active_phys_h_mm;
+        phys_oriented = c->active_phys_oriented;
+      } else {
+        focal_mm = c->focal_mm;
+        phys_w_mm = (double)c->sensor_w * (c->pixel_size_um * 1e-3);
+        phys_h_mm = (double)c->sensor_h * (c->pixel_size_um * 1e-3);
+        phys_oriented = false;
+      }
+      if (source_tag == 1) {
+        src_w = c->active_still_w;
+        src_h = c->active_still_h;
+      } else {
+        src_w = c->preview_w;
+        src_h = c->preview_h;
+      }
+      found = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_cal_lock);
+  if (!found) return false;
+  return camera_compute_intrinsics_phys(focal_mm, phys_w_mm, phys_h_mm,
+                                        phys_oriented, src_w, src_h,
+                                        width, height, out);
+}
+
+bool camera_stream_intrinsics(CFStringRef port, size_t width, size_t height,
+                              simd_float3x3 *out) {
+  return camera_stream_intrinsics_for_source(port, 0, width, height, out);
+}
 int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
                            CFTypeRef *out) {
   (void)deviceID;
@@ -1193,6 +1451,7 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
     state->sceneMeta = (struct SceneMeta){
         SCENE_META_AE_STABLE, 400, 32.0f, 1.0f / 100.0f, 256};
+    camera_record_calibration(state->port, state->width, state->height, state->properties);
     [streams addObject:(id)stream];
     CFRelease(stream);
   }

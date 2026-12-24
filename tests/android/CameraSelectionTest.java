@@ -102,6 +102,41 @@ public final class CameraSelectionTest {
             throw new AssertionError("normal rear mode must use back source for Back Camera FPS capability");
         if (!"back-60".equals(CameraSelection.rearCapabilitySource(true, "back-60", null)))
             throw new AssertionError("missing wide source must fall back to back source");
+
+        // Pinned request survives preference changes on resume.
+        if (CameraSelection.resolveRequest(false, false, true, Request.BACK) != Request.BACK)
+            throw new AssertionError("pinned BACK request must win over preferWide");
+        if (CameraSelection.resolveRequest(false, false, true, null) != Request.PREFER_WIDE)
+            throw new AssertionError("unpinned preferWide request");
+        if (CameraSelection.resolveRequest(true, false, false, null) != Request.FRONT)
+            throw new AssertionError("unpinned front request");
+        if (CameraSelection.resolveRequest(false, true, false, null) != Request.WIDE)
+            throw new AssertionError("unpinned wide request");
+
+        // Physical sensor size aligned to the post-rotation wire axes (for both SW and HW 90/270).
+        float[] r0 = CameraSelection.orientedPhysicalSize(8.0f, 6.0f, 4000, 3000, 0);
+        assertClose(r0[0], 8.0f, "rot0 w");
+        assertClose(r0[1], 6.0f, "rot0 h");
+        float[] r90 = CameraSelection.orientedPhysicalSize(8.0f, 6.0f, 4000, 3000, 90);
+        assertClose(r90[0], 6.0f, "rot90 w");
+        assertClose(r90[1], 8.0f, "rot90 h");
+        float[] r270 = CameraSelection.orientedPhysicalSize(6.0f, 8.0f, 4000, 3000, 270);
+        assertClose(r270[0], 6.0f, "rot270 swapped input w");
+        assertClose(r270[1], 8.0f, "rot270 swapped input h");
+        float[] r180 = CameraSelection.orientedPhysicalSize(8.0f, 6.0f, 4000, 3000, 180);
+        assertClose(r180[0], 8.0f, "rot180 w");
+        assertClose(r180[1], 6.0f, "rot180 h");
+        float[] rBad = CameraSelection.orientedPhysicalSize(0.0f, 6.0f, 4000, 3000, 90);
+        assertClose(rBad[0], 0.0f, "invalid w");
+        assertClose(rBad[1], 0.0f, "invalid h");
+
+        // Focal-length scaling with active Camera2 CONTROL_ZOOM_RATIO.
+        assertClose(CameraSelection.scaleFocalMm(6.72f, null, null), 6.72f, "no zoom");
+        assertClose(CameraSelection.scaleFocalMm(6.72f, null, 2.0f), 13.44f, "main 2x zoom");
+        assertClose(CameraSelection.scaleFocalMm(2.0f, 0.5f, 0.5f), 2.0f, "ultrawide base zoom");
+        assertClose(CameraSelection.scaleFocalMm(2.0f, 0.5f, 0.75f), 3.0f, "ultrawide 1.5x zoom");
+        assertClose(CameraSelection.scaleFocalMm(0.0f, null, 2.0f), 0.0f, "invalid focal");
+        assertClose(CameraSelection.scaleFocalMm(6.72f, null, Float.NaN), 6.72f, "nan active zoom");
     }
 
     private static void assertClose(Float actual, float expected, String label) {

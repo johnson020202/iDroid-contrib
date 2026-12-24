@@ -38,6 +38,46 @@ final class CameraSelection<T> {
         }
     }
 
+    static Request resolveRequest(boolean front, boolean wide, boolean preferWide, Request pinned) {
+        if (pinned != null) return pinned;
+        return front ? Request.FRONT : wide ? Request.WIDE : preferWide ? Request.PREFER_WIDE : Request.BACK;
+    }
+
+    static float[] orientedPhysicalSize(float physW, float physH,
+                                        int arrayW, int arrayH,
+                                        int rotationDegrees) {
+        if (!(physW > 0f) || !(physH > 0f)
+                || !Float.isFinite(physW) || !Float.isFinite(physH)) {
+            return new float[]{0f, 0f};
+        }
+        float w = physW, h = physH;
+        if (arrayW > 0 && arrayH > 0 && ((w > h && arrayW < arrayH) || (w < h && arrayW > arrayH))) {
+            float tmp = w;
+            w = h;
+            h = tmp;
+        }
+        int norm = ((rotationDegrees % 360) + 360) % 360;
+        if (norm == 90 || norm == 270) {
+            float tmp = w;
+            w = h;
+            h = tmp;
+        }
+        return new float[]{w, h};
+    }
+
+    /**
+     * Scales a base lens focal length (mm) measured at {@code referenceZoom} (default 1.0f)
+     * to match the active Camera2 {@code CONTROL_ZOOM_RATIO}. Returns 0f for invalid input.
+     */
+    static float scaleFocalMm(float focalMm, Float referenceZoom, Float activeZoom) {
+        if (!(focalMm > 0f) || !Float.isFinite(focalMm)) return 0f;
+        if (activeZoom == null || !Float.isFinite(activeZoom) || activeZoom <= 0f) return focalMm;
+        float ref = (referenceZoom != null && Float.isFinite(referenceZoom) && referenceZoom > 0f)
+                ? referenceZoom : 1.0f;
+        float scaled = focalMm * (activeZoom / ref);
+        return Float.isFinite(scaled) && scaled > 0f ? scaled : 0f;
+    }
+
     T selected() {
         switch (request) {
             case FRONT: return front;

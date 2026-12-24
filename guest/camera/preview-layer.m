@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nv12.h"
+#import <Accelerate/Accelerate.h>
+#import <CoreMedia/CMSampleBuffer.h>
 #import <CoreMedia/CMSync.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
+
+#include "base.h"
 
 // The D27 camera graph uses this helper to copy timing and sample metadata when
 // a node replaces an image. It also updates the caller's cached format description.
@@ -111,7 +115,13 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
 @end
 
 static void (*renderSample)(id, SEL, CMSampleBufferRef, id);
+static void (*renderRemoteSampleOrig)(id, SEL, CMSampleBufferRef, id);
 static char converterKey;
+
+static void renderRemoteSample(id sink, SEL selector, CMSampleBufferRef sample, id input) {
+  camera_attach_intrinsics(sample);
+  renderRemoteSampleOrig(sink, selector, sample, input);
+}
 
 static void renderPreview(id sink, SEL selector, CMSampleBufferRef sample, id input) {
   CMSampleBufferRef copy = NULL;
@@ -144,4 +154,8 @@ __attribute__((constructor)) static void installPreviewConversion(void) {
   Method render = class_getInstanceMethod(sink, NSSelectorFromString(@"renderSampleBuffer:forInput:"));
   if (render)
     renderSample = (void *)method_setImplementation(render, (IMP)renderPreview);
+  Class remoteSink = NSClassFromString(@"BWRemoteQueueSinkNode");
+  Method remoteRender = class_getInstanceMethod(remoteSink, NSSelectorFromString(@"renderSampleBuffer:forInput:"));
+  if (remoteRender)
+    renderRemoteSampleOrig = (void *)method_setImplementation(remoteRender, (IMP)renderRemoteSample);
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // On macOS: clang tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia
 //   -framework CoreVideo -framework Accelerate -o /tmp/camera-outputs && /tmp/camera-outputs
+#import "../../guest/camera/base.h"
 #import "../../guest/camera/provider.m"
 #include <assert.h>
 
@@ -290,6 +291,122 @@ static void test_bgra_output(bool native) {
   stream_dispose(stream);
 }
 
+static void test_camera_intrinsics(void) {
+  simd_float3x3 m;
+  // Unoriented plist fallback: 3264x2448 at 2.9490196 um -> ~9.6256 x 7.2192 mm, f = 6.72 mm.
+  assert(camera_compute_intrinsics(6.72, 2.9490196, 3264, 2448, 1920, 1440, 1920, 1440, &m));
+  assert(fabs(m.columns[0].x - 1340.425) < 0.1);
+  assert(fabs(m.columns[1].y - 1340.425) < 0.1);
+  assert(fabs(m.columns[2].x - 960.0) < 0.01);
+  assert(fabs(m.columns[2].y - 720.0) < 0.01);
+  assert(fabs(m.columns[2].z - 1.0) < 0.01);
+
+  // Regression: hardware SCALER_ROTATE_AND_CROP_90 vs software 90-degree rotation.
+  // Sensor: 8x6 mm, focal: 5 mm, unrotated reader: 1440x1080.
+  // Wire-oriented physical axes after 90-degree rotation are 6x8 mm (portrait sensor).
+  // HW rotate-and-crop delivers 1440x1080 landscape frames from the 6x8 mm axes:
+  //   src_scale = max(1440/6, 1080/8) = 240 px/mm -> f = 5 * 240 = 1200 px.
+  assert(camera_compute_intrinsics_phys(5.0, 6.0, 8.0, true, 1440, 1080, 1440, 1080, &m));
+  assert(fabs(m.columns[0].x - 1200.0) < 0.01);
+  // Software rotation swaps wire dimensions to 1080x1440 matching the 6x8 mm axes:
+  //   src_scale = max(1080/6, 1440/8) = 180 px/mm -> f = 5 * 180 = 900 px.
+  assert(camera_compute_intrinsics_phys(5.0, 6.0, 8.0, true, 1080, 1440, 1080, 1440, &m));
+  assert(fabs(m.columns[0].x - 900.0) < 0.01);
+
+  // Invalid inputs return false.
+  assert(!camera_compute_intrinsics(0.0, 2.95, 3264, 2448, 0, 0, 1920, 1440, &m));
+  assert(!camera_compute_intrinsics(-6.72, 2.95, 3264, 2448, 0, 0, 1920, 1440, &m));
+  assert(!camera_compute_intrinsics(6.72, 0.0, 3264, 2448, 0, 0, 1920, 1440, &m));
+  assert(!camera_compute_intrinsics(NAN, 2.95, 3264, 2448, 0, 0, 1920, 1440, &m));
+  assert(!camera_compute_intrinsics(INFINITY, 2.95, 3264, 2448, 0, 0, 1920, 1440, &m));
+  assert(!camera_compute_intrinsics(6.72, 2.95, 0, 2448, 0, 0, 1920, 1440, &m));
+  assert(!camera_compute_intrinsics(6.72, 2.95, 3264, 2448, 0, 0, 0, 1440, &m));
+  assert(!camera_compute_intrinsics(6.72, 2.95, 3264, 2448, 0, 0, 1920, 1440, NULL));
+
+  // End-to-end 28-byte calibrated header through pump_stream with NV12 and BGRA outputs.
+  init_stream();
+  CFTypeRef stream = CFSTR("cal-pump");
+  state.width = 32;
+  state.height = 16;
+  state.port = CFRetain(CFSTR("PortTypeBack"));
+  state.unique = CFRetain(CFSTR("test-cal"));
+  camera_record_calibration(CFSTR("PortTypeBack"), 3264, 2448,
+                            @{@"FocalLength": @6.72, @"PixelSize": @2.9490196});
+  __block int nv12_ok = 0, bgra_ok = 0, still_ok = 0;
+  void (^verify_sample)(CVPixelBufferRef, int, double, int *) =
+      ^(CVPixelBufferRef pixel, int expected_tag, double expected_f, int *counter) {
+        CMVideoFormatDescriptionRef fmt = NULL;
+        assert(!CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixel, &fmt));
+        CMSampleTimingInfo timing = {kCMTimeInvalid, CMTimeMake(1, 30), kCMTimeInvalid};
+        CMSampleBufferRef sample = NULL;
+        assert(!CMSampleBufferCreateReadyWithImageBuffer(NULL, pixel, fmt, &timing, &sample));
+        CFTypeRef tagObj = CVBufferCopyAttachment(pixel, CFSTR("iDroidCameraSourceTag"), NULL);
+        int tagVal = -1;
+        assert(tagObj && CFGetTypeID(tagObj) == CFNumberGetTypeID());
+        assert(CFNumberGetValue((CFNumberRef)tagObj, kCFNumberIntType, &tagVal));
+        assert(tagVal == expected_tag);
+        CFRelease(tagObj);
+        camera_attach_intrinsics(sample);
+        CFDataRef data = (CFDataRef)CMGetAttachment(
+            sample, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL);
+        assert(data && CFDataGetLength(data) == (CFIndex)sizeof(simd_float3x3));
+        simd_float3x3 got;
+        memcpy(&got, CFDataGetBytePtr(data), sizeof(got));
+        assert(fabs(got.columns[0].x - expected_f) < 0.05);
+        assert(fabs(got.columns[1].y - expected_f) < 0.05);
+        CFRelease(sample);
+        CFRelease(fmt);
+        (*counter)++;
+      };
+  FrameHandler nv12_h = ^(CVPixelBufferRef pixel, CMTime pts) {
+    (void)pts;
+    verify_sample(pixel, 0, 20.0, &nv12_ok);
+  };
+  FrameHandler bgra_h = ^(CVPixelBufferRef pixel, CMTime pts) {
+    (void)pts;
+    verify_sample(pixel, 0, 20.0, &bgra_ok);
+  };
+  FrameHandler still_h = ^(CVPixelBufferRef pixel, CMTime pts) {
+    (void)pts;
+    verify_sample(pixel, 1, 13.333333, &still_ok);
+  };
+  set(stream, CFSTR("VideoOutputsEnabled"),
+      (CFTypeRef)@{@"PrimaryScaler": @YES, @"Extra": @YES, @"StillImage": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"PrimaryScaler": @{@"PixelBufferHandler": [[nv12_h copy] autorelease]},
+      @"Extra": @{@"PixelBufferHandler": [[bgra_h copy] autorelease]},
+      @"StillImage": @{@"PixelBufferHandler": [[still_h copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"PrimaryScaler": configuration(32, 16),
+      @"Extra": pool_config(32, 16, kCVPixelFormatType_32BGRA),
+      @"StillImage": configuration(16, 16)});
+
+  FILE *input = tmpfile();
+  assert(input);
+  // Preview 32x16, still 16x16, focal 5.0 mm, wire-oriented sensor 8.0 x 6.0 mm.
+  // For 32x16 preview: src_scale=max(32/8,16/6)=4 -> f=5*4=20.0 px.
+  // For 16x16 still:   src_scale=max(16/8,16/6)=8/3 -> f=5*8/3=13.3333 px.
+  struct FrameSize sizes[] = {{32, 16}, {16, 16}};
+  float cal[3] = {5.0f, 8.0f, 6.0f};
+  assert(fwrite(sizes, sizeof sizes, 1, input) == 1);
+  assert(fwrite(cal, sizeof cal, 1, input) == 1);
+  uint8_t pixels[32 * 16 * 3 / 2];
+  memset(pixels, 64, sizeof pixels);
+  uint8_t tag0 = 0, tag1 = 1;
+  int64_t ts0 = 1000000000LL, ts1 = 1033333333LL;
+  assert(fwrite(&tag0, 1, 1, input) == 1 && fwrite(&ts0, sizeof ts0, 1, input) == 1 &&
+         fwrite(pixels, 32 * 16 * 3 / 2, 1, input) == 1);
+  assert(fwrite(&tag1, 1, 1, input) == 1 && fwrite(&ts1, sizeof ts1, 1, input) == 1 &&
+         fwrite(pixels, 16 * 16 * 3 / 2, 1, input) == 1);
+  rewind(input);
+  state.control = dup(fileno(input)) + 1;
+  state.pumping = true;
+  pump_stream(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeBack"), true);
+  fclose(input);
+  assert(nv12_ok == 1 && bgra_ok == 1 && still_ok == 1);
+  stream_dispose(stream);
+}
+
 int main(void) {
   @autoreleasepool {
     test_dynamic_outputs();
@@ -298,6 +415,7 @@ int main(void) {
     test_bgra_output(false);
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
-    puts("camera: NV12 and BGRA outputs, zero and nonzero source times, reopen: OK");
+    test_camera_intrinsics();
+    puts("camera: NV12 and BGRA outputs, zero and nonzero source times, reopen, intrinsics: OK");
   }
 }

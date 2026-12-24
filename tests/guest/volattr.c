@@ -3,10 +3,12 @@
 // getattrlist of volume attributes: variable-length data (names) must come after every
 // fixed field, whatever mix is asked for (MobileInstallation asks for the mount point,
 // the UUID and the file system's type name).
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static int check(const char* what, attrgroup_t vol, int nrefs_expected) {
@@ -66,8 +68,48 @@ static int check_relpath(const char* path, const char* expected) {
   return pos + r.rel.attr_length > r.len || memcmp((const char*)&r + pos, expected, r.rel.attr_length) != 0;
 }
 
+static int check_faults(void) {
+  size_t page = (size_t)getpagesize();
+  void* bad = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  void* ro = mmap(NULL, page, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (bad == MAP_FAILED || ro == MAP_FAILED) return 1;
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_OBJTYPE};
+  char out[64];
+  int fail = 0;
+  void* bad_out[] = {bad, ro, (void*)0x7fffff000000ULL};
+  errno = 0;
+  fail |= getattrlist(bad, &al, out, sizeof out, 0) != -1 || errno != EFAULT;
+  errno = 0;
+  fail |= getattrlist("/", bad, out, sizeof out, 0) != -1 || errno != EFAULT;
+  errno = 0;
+  fail |= getattrlistat(AT_FDCWD, bad, &al, out, sizeof out, 0) != -1 || errno != EFAULT;
+  errno = 0;
+  fail |= getattrlist("/nonexistent-idroid-volattr", &al, (void*)0x7fffff000000ULL, sizeof out, 0) != -1 ||
+          errno != ENOENT;
+  int fd = open("/", O_RDONLY);
+  fail |= fd < 0;
+  for (size_t i = 0; i < 3; ++i) {
+    errno = 0;
+    fail |= getattrlist("/", &al, bad_out[i], sizeof out, 0) != -1 || errno != EFAULT;
+    errno = 0;
+    fail |= getattrlistat(AT_FDCWD, "/", &al, bad_out[i], sizeof out, 0) != -1 || errno != EFAULT;
+    if (fd >= 0) {
+      errno = 0;
+      fail |= fgetattrlist(fd, &al, bad_out[i], sizeof out, 0) != -1 || errno != EFAULT;
+    }
+  }
+  if (fd >= 0) close(fd);
+  errno = 0;
+  fail |= fgetattrlist(-1, &al, (void*)0x7fffff000000ULL, sizeof out, 0) != -1 || errno != EBADF;
+  munmap(bad, page);
+  munmap(ro, page);
+  if (fail) printf("fault checks failed\n");
+  return fail;
+}
+
 int main(void) {
   int bad = 0;
+  bad += check_faults();
   bad += check_relpath("/", "/");
   bad += check_relpath("/System/Library", "/System/Library");
   bad += check("mi", ATTR_VOL_MOUNTPOINT | ATTR_VOL_UUID | ATTR_VOL_FSTYPENAME, 2);

@@ -743,7 +743,6 @@ bool folds_names(const char* host_path, int fd, const struct stat& st, bool* kno
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false,
                    BulkDirectory* bulk = nullptr) {
-  if (!bulk && size && !vm::range_in_guest(buf, size)) return Sys::fail(d::EFAULT_);
   uint32_t single[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   if (!bulk && !copy_in(single, alist, sizeof single)) return Sys::fail(d::EFAULT_);
   const uint32_t* al = bulk ? bulk->attrs : single;
@@ -824,7 +823,17 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (ext & kCmnExtRealDev) fixed += 4;
   if (ext & kCmnExtRealFsid) fixed += 8;
 
-  AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(size), 4, fixed, false};
+  size_t out_cap = bulk ? static_cast<size_t>(size)
+                        : static_cast<size_t>(std::min<uint64_t>(size, 1u << 20));
+  std::vector<uint8_t> staged;
+  uint8_t* out_buf;
+  if (bulk) {
+    out_buf = reinterpret_cast<uint8_t*>(buf);
+  } else {
+    staged.resize(out_cap);
+    out_buf = staged.empty() ? nullptr : staged.data();
+  }
+  AttrOut o{out_buf, static_cast<uint32_t>(out_cap), 4, fixed, false};
   // ATTR_CMN_ERROR comes right after the returned set, out of bit order, and only when
   // the caller cannot tell from the returned set what is there (no returned set asked
   // for, or FSOPT_PACK_INVAL_ATTRS): otherwise it is neither packed nor reported, though
@@ -1096,7 +1105,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   uint32_t total = o.var;
   if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
-  if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
+  if (out_cap >= 4) memcpy(out_buf, &total, 4);
+  if (!bulk && size > 0) {
+    size_t to_copy = std::min<size_t>(out_cap, o.var);
+    if (to_copy > 0 && !copy_out(buf, out_buf, to_copy)) return Sys::fail(d::EFAULT_);
+  }
   return Sys::ok();
 }
 
@@ -3181,8 +3194,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       bool isat = n == B_getattrlistat;
       uint64_t opts = isat ? a[5] : a[4];
-      const char* gpth = gstr(a[isat ? 1 : 0]);
-      if (!gpth) { *out = Sys::fail(d::EFAULT_); return true; }
+      char gpth[kDarwinPathMax];
+      if ((e = copy_in_path(a[isat ? 1 : 0], gpth))) { *out = Sys::fail(e); return true; }
       size_t len = strlen(gpth);
       // A path that ends in a slash names a directory: a link there must be followed (and
       // fails with ELOOP under "/.nofollow/" or FSOPT_NOFOLLOW_ANY).

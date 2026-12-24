@@ -282,3 +282,142 @@ func TestCopyJBSafety(t *testing.T) {
 		t.Fatal("copyJB accepted a symlink with NUL in linkname")
 	}
 }
+
+func TestSileoTarRefusesSymlinksAndBadInputs(t *testing.T) {
+	outside, inputs := sileoFixture(t)
+
+	// Out-of-root absolute symlink.
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(outside, inputs[0].name), filepath.Join(dir, inputs[0].name)); err != nil {
+		t.Fatal(err)
+	}
+	rawDeb, err := os.ReadFile(filepath.Join(outside, inputs[1].name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, inputs[1].name), rawDeb, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := sileoTar(dir, inputs, &out); err == nil {
+		t.Fatal("sileoTar accepted an out-of-root symlinked bootstrap")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("%d bytes written for out-of-root symlink", out.Len())
+	}
+
+	// Relative in-root leaf symlink must also be rejected (os.Root.OpenFile alone may follow it).
+	inRoot := t.TempDir()
+	realDeb := filepath.Join(inRoot, "real.deb")
+	if err := os.WriteFile(realDeb, rawDeb, 0644); err != nil {
+		t.Fatal(err)
+	}
+	rawBoot, err := os.ReadFile(filepath.Join(outside, inputs[0].name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inRoot, inputs[0].name), rawBoot, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real.deb", filepath.Join(inRoot, inputs[1].name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sileoTar(inRoot, inputs, &out); err == nil {
+		t.Fatal("sileoTar accepted an in-root leaf symlinked deb")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("%d bytes written for in-root symlink", out.Len())
+	}
+
+	// Non-regular input (directory) must be rejected.
+	dirInput := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirInput, inputs[0].name), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirInput, inputs[1].name), rawDeb, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sileoTar(dirInput, inputs, &out); err == nil {
+		t.Fatal("sileoTar accepted a directory as bootstrap")
+	}
+
+	// Traversal name and negative expected size must be rejected.
+	badName := []sileoInput{{name: "../" + inputs[0].name, size: inputs[0].size, sha256: inputs[0].sha256}, inputs[1]}
+	if err := sileoTar(outside, badName, &out); err == nil {
+		t.Fatal("sileoTar accepted a traversal input name")
+	}
+	negSize := []sileoInput{{name: inputs[0].name, size: -1, sha256: inputs[0].sha256}, inputs[1]}
+	if err := sileoTar(outside, negSize, &out); err == nil {
+		t.Fatal("sileoTar accepted a negative expected size")
+	}
+}
+
+func TestDebMembersHardening(t *testing.T) {
+	control := makeTar(t, []tarEntry{{name: "control", kind: tar.TypeReg, mode: 0644, body: "Package: x\n"}})
+	data := makeTar(t, nil)
+
+	// Duplicate control.tar must be rejected instead of overwriting silently.
+	var dupControl bytes.Buffer
+	dupControl.WriteString("!<arch>\n")
+	for _, m := range []struct {
+		name string
+		body []byte
+	}{
+		{"control.tar", control},
+		{"control.tar", control},
+		{"data.tar", data},
+	} {
+		fmt.Fprintf(&dupControl, "%-16s%-12d%-6d%-6d%-8s%-10d`\n", m.name, 0, 0, 0, "100644", len(m.body))
+		dupControl.Write(m.body)
+		if len(m.body)&1 == 1 {
+			dupControl.WriteByte('\n')
+		}
+	}
+	if _, _, err := debMembersFromReader(bytes.NewReader(dupControl.Bytes()), "dup.deb", int64(dupControl.Len())); err == nil {
+		t.Fatal("debMembersFromReader accepted duplicate control archive")
+	}
+
+	// Duplicate data.tar must be rejected.
+	var dupData bytes.Buffer
+	dupData.WriteString("!<arch>\n")
+	for _, m := range []struct {
+		name string
+		body []byte
+	}{
+		{"control.tar", control},
+		{"data.tar", data},
+		{"data.tar", data},
+	} {
+		fmt.Fprintf(&dupData, "%-16s%-12d%-6d%-6d%-8s%-10d`\n", m.name, 0, 0, 0, "100644", len(m.body))
+		dupData.Write(m.body)
+		if len(m.body)&1 == 1 {
+			dupData.WriteByte('\n')
+		}
+	}
+	if _, _, err := debMembersFromReader(bytes.NewReader(dupData.Bytes()), "dup-data.deb", int64(dupData.Len())); err == nil {
+		t.Fatal("debMembersFromReader accepted duplicate data archive")
+	}
+
+	// Leading '+' in ar decimal size field must be rejected.
+	var plusSize bytes.Buffer
+	plusSize.WriteString("!<arch>\n")
+	fmt.Fprintf(&plusSize, "%-16s%-12d%-6d%-6d%-8s%-10s`\n", "control.tar", 0, 0, 0, "100644", fmt.Sprintf("+%d", len(control)))
+	plusSize.Write(control)
+	if len(control)&1 == 1 {
+		plusSize.WriteByte('\n')
+	}
+	fmt.Fprintf(&plusSize, "%-16s%-12d%-6d%-6d%-8s%-10d`\n", "data.tar", 0, 0, 0, "100644", len(data))
+	plusSize.Write(data)
+	if _, _, err := debMembersFromReader(bytes.NewReader(plusSize.Bytes()), "plus.deb", int64(plusSize.Len())); err == nil {
+		t.Fatal("debMembersFromReader accepted signed size field")
+	}
+
+	// Mismatched actual length vs expectedSize must be rejected.
+	valid := makeDeb(map[string][]byte{"control.tar": control, "data.tar": data}, []string{"control.tar", "data.tar"})
+	if _, _, err := debMembersFromReader(bytes.NewReader(valid), "short.deb", int64(len(valid)+1)); err == nil {
+		t.Fatal("debMembersFromReader accepted short reader")
+	}
+	if _, _, err := debMembersFromReader(bytes.NewReader(valid), "long.deb", int64(len(valid)-1)); err == nil {
+		t.Fatal("debMembersFromReader accepted oversized reader")
+	}
+}

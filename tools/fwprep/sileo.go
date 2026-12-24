@@ -30,6 +30,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
+	"golang.org/x/sys/unix"
 )
 
 type sileoInput struct {
@@ -85,12 +86,22 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 	if len(inputs) != 2 {
 		return fmt.Errorf("expected 2 sileo inputs, got %d", len(inputs))
 	}
-	for _, in := range inputs {
-		if err := sileoVerify(filepath.Join(dir, in.name), in); err != nil {
-			return err
-		}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
 	}
-	control, data, err := debMembers(filepath.Join(dir, inputs[1].name))
+	defer root.Close()
+	bootstrap, err := openSileoInput(root, inputs[0])
+	if err != nil {
+		return err
+	}
+	defer bootstrap.Close()
+	deb, err := openSileoInput(root, inputs[1])
+	if err != nil {
+		return err
+	}
+	defer deb.Close()
+	control, data, err := debMembersFromReader(deb, filepath.Base(inputs[1].name), inputs[1].size)
 	if err != nil {
 		return err
 	}
@@ -100,11 +111,6 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 	}
 
 	tw := tar.NewWriter(w)
-	bootstrap, err := os.Open(filepath.Join(dir, inputs[0].name))
-	if err != nil {
-		return err
-	}
-	defer bootstrap.Close()
 	zr, err := zstd.NewReader(bufio.NewReaderSize(bootstrap, 1<<20))
 	if err != nil {
 		return err
@@ -149,21 +155,57 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 	return tw.Close()
 }
 
-func sileoVerify(path string, in sileoInput) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+// openSileoInput opens a regular file inside root without following symlinks, verifies its
+// size and SHA-256 on that descriptor, and rewinds it so callers consume the verified bytes.
+func openSileoInput(root *os.Root, in sileoInput) (*os.File, error) {
+	if in.name == "" || in.name == "." || in.name == ".." || strings.ContainsAny(in.name, "/\\\x00") {
+		return nil, fmt.Errorf("%s: invalid input name", in.name)
 	}
-	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
+	if in.size < 0 {
+		return nil, fmt.Errorf("%s: negative expected size", in.name)
+	}
+	lst, err := root.Lstat(in.name)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if lst.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s: refusing symlink", in.name)
+	}
+	if !lst.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", in.name)
+	}
+	f, err := root.OpenFile(in.name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || !os.SameFile(lst, st) {
+		f.Close()
+		return nil, fmt.Errorf("%s: input changed while opening", in.name)
+	}
+	if st.Size() != in.size {
+		f.Close()
+		return nil, fmt.Errorf("%s is not the file from %s (size or SHA-256 differs)", in.name, in.url)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, in.size+1))
+	if err != nil {
+		f.Close()
+		return nil, err
 	}
 	if n != in.size || hex.EncodeToString(h.Sum(nil)) != in.sha256 {
-		return fmt.Errorf("%s is not the file from %s (size or SHA-256 differs)", in.name, in.url)
+		f.Close()
+		return nil, fmt.Errorf("%s is not the file from %s (size or SHA-256 differs)", in.name, in.url)
 	}
-	return nil
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // jbName is an archive member's path under var/jb, or "" for one that is not under it.
@@ -290,34 +332,64 @@ type debMember struct {
 
 // debMembers reads a Debian package (an ar archive) for its control and data archives.
 func debMembers(path string) (control, data debMember, err error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return control, data, err
 	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return control, data, err
+	}
+	if !st.Mode().IsRegular() {
+		return control, data, fmt.Errorf("%s: not a regular file", filepath.Base(path))
+	}
+	return debMembersFromReader(f, filepath.Base(path), st.Size())
+}
+
+// debMembersFromReader reads a Debian package (an ar archive) from r for its control and data archives.
+func debMembersFromReader(r io.Reader, fileName string, expectedSize int64) (control, data debMember, err error) {
+	if expectedSize < 0 {
+		return control, data, fmt.Errorf("%s: negative Debian package size", fileName)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, expectedSize+1))
+	if err != nil {
+		return control, data, err
+	}
+	if int64(len(raw)) != expectedSize {
+		return control, data, fmt.Errorf("%s: Debian package size changed while reading", fileName)
+	}
 	const magic = "!<arch>\n"
 	if !bytes.HasPrefix(raw, []byte(magic)) {
-		return control, data, fmt.Errorf("%s: not a Debian package", filepath.Base(path))
+		return control, data, fmt.Errorf("%s: not a Debian package", fileName)
 	}
 	for off := len(magic); off+60 <= len(raw); {
 		hdr := raw[off : off+60]
 		name := strings.TrimSuffix(strings.TrimRight(string(hdr[:16]), " "), "/")
-		size, perr := strconv.Atoi(strings.TrimRight(string(hdr[48:58]), " "))
+		sizeU, perr := strconv.ParseUint(strings.TrimRight(string(hdr[48:58]), " "), 10, 63)
 		trailer := string(hdr[58:60])
 		off += 60
-		if perr != nil || trailer != "`\n" || size < 0 || size > len(raw)-off {
-			return control, data, fmt.Errorf("%s: damaged Debian package", filepath.Base(path))
+		if perr != nil || trailer != "`\n" || sizeU > uint64(len(raw)-off) {
+			return control, data, fmt.Errorf("%s: damaged Debian package", fileName)
 		}
+		size := int(sizeU)
 		m := debMember{name, raw[off : off+size]}
 		switch {
 		case strings.HasPrefix(name, "control.tar"):
+			if control.body != nil {
+				return control, data, fmt.Errorf("%s: duplicate control archive", fileName)
+			}
 			control = m
 		case strings.HasPrefix(name, "data.tar"):
+			if data.body != nil {
+				return control, data, fmt.Errorf("%s: duplicate data archive", fileName)
+			}
 			data = m
 		}
 		off += size + size&1
 	}
 	if control.body == nil || data.body == nil {
-		return control, data, fmt.Errorf("%s: no control or data archive", filepath.Base(path))
+		return control, data, fmt.Errorf("%s: no control or data archive", fileName)
 	}
 	return control, data, nil
 }

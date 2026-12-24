@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -94,8 +95,8 @@ func TestLocalIPSWHardening(t *testing.T) {
 	if _, err := parseLocalIPSW(bytes.NewReader(raw), int64(len(raw)), nil); err == nil {
 		t.Fatal("empty members list unexpectedly accepted")
 	}
-	if _, err := parseLocalIPSW(bytes.NewReader(raw), int64(len(raw)), []ipswMember{{name: "dt", size: math.MaxUint64}}); err == nil {
-		t.Fatal("oversized member size unexpectedly accepted")
+	if _, err := parseLocalIPSW(bytes.NewReader(raw), int64(len(raw)), []ipswMember{{name: "dt", size: math.MaxUint64}}); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+		t.Fatalf("expected max-size error for oversized member, got %v", err)
 	}
 	if _, err := (&localIPSW{tree_: "missing"}).tree(); err == nil {
 		t.Fatal("missing device tree member unexpectedly succeeded")
@@ -107,6 +108,15 @@ func TestLocalIPSWHardening(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	origSize := a.members["dt"].UncompressedSize64
+	a.members["dt"].UncompressedSize64 = math.MaxUint64
+	if err := a.extractFile("dt", filepath.Join(dir, "oversized")); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+		t.Fatalf("expected max-size error from extractFile, got %v", err)
+	}
+	if _, err := a.tree(); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+		t.Fatalf("expected max-size error from tree, got %v", err)
+	}
+	a.members["dt"].UncompressedSize64 = origSize
 	sentinel := filepath.Join(t.TempDir(), "sentinel")
 	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)

@@ -24,13 +24,27 @@ def terms(text):
     it names a license or has none."""
     if 'SPDX-License-Identifier' in text:
         return None
-    m = re.search(r'(?im)^.*copyright', text)
-    if not m:
+    start = None
+    in_block = False
+    pos = 0
+    for line in text.splitlines(True):
+        if re.search(r'(?i)copyright', line) or (
+            (in_block or COMMENT.match(line)) and HOLDER.match(MARKER.sub('', line))
+        ):
+            start = pos
+            break
+        opened = line.rfind('/*')
+        closed = line.rfind('*/')
+        if opened >= 0 and closed < opened:
+            in_block = True
+        elif closed >= 0:
+            in_block = False
+        pos += len(line)
+    if start is None:
         return None
-    start = m.start()
-    opened = text.rfind('/*', 0, start)
-    in_block = (text[start:m.end()].lstrip().startswith('/*') or
-                (opened >= 0 and text.find('*/', opened, start) < 0))
+    line_end = text.find('\n', start)
+    first_line = text[start:] if line_end < 0 else text[start:line_end]
+    in_block = in_block or first_line.lstrip().startswith('/*')
     lines = []
     for line in text[start:].splitlines():
         if not in_block and not COMMENT.match(line):

@@ -70,6 +70,58 @@ class Terms(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertNotIn("contributors", found[1])
 
+    def test_notice_starting_with_c_symbol(self):
+        text = (
+            "/* (C) 2024 Fixture Authors\n"
+            " * Permission to share this synthetic fixture is granted.\n"
+            " */\n"
+            "int x;\n"
+        )
+        self.assertEqual(source_terms.terms(text), (
+            "(C) 2024 Fixture Authors\n"
+            "Permission to share this synthetic fixture is granted.",
+            "permission to share this synthetic fixture is granted."))
+
+    def test_later_copyright_clause_keeps_c_symbol_notice(self):
+        text = (
+            "/* (C) 2024 Fixture Authors\n"
+            " * Permission to share this synthetic fixture is granted.\n"
+            " * Retain this copyright notice and permission.\n"
+            " */\n"
+            "int x;\n"
+        )
+        self.assertEqual(source_terms.terms(text), (
+            "(C) 2024 Fixture Authors\n"
+            "Permission to share this synthetic fixture is granted.\n"
+            "Retain this copyright notice and permission.",
+            "permission to share this synthetic fixture is granted. "
+            "retain this copyright notice and permission."))
+
+    def test_c_expression_does_not_hide_later_notice(self):
+        text = (
+            "int y = (c) 0;\n"
+            "/* cast (c) 0 to int */\n"
+            "/* (C) 2024 Fixture Authors\n"
+            " * Permission to share this synthetic fixture is granted.\n"
+            " */\n"
+        )
+        self.assertEqual(source_terms.terms(text), (
+            "(C) 2024 Fixture Authors\n"
+            "Permission to share this synthetic fixture is granted.",
+            "permission to share this synthetic fixture is granted."))
+
+    def test_unstarred_block_c_symbol_notice(self):
+        text = (
+            "/*\n"
+            "(C) 2024 Fixture Authors\n"
+            "Permission to share this synthetic fixture is granted.\n"
+            "*/\n"
+        )
+        self.assertEqual(source_terms.terms(text), (
+            "(C) 2024 Fixture Authors\n"
+            "Permission to share this synthetic fixture is granted.",
+            "permission to share this synthetic fixture is granted."))
+
 
 if __name__ == "__main__":
     unittest.main()

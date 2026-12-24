@@ -30,11 +30,13 @@ public final class LogProvider extends ContentProvider {
     }
 
     private File file(Uri uri) throws FileNotFoundException {
-        String name = uri.getLastPathSegment();
-        if (name == null || name.contains("/") || name.startsWith(".")) throw new FileNotFoundException(String.valueOf(uri));
-        File f = new File(dir(getContext()), name);
-        if (!f.isFile()) throw new FileNotFoundException(String.valueOf(uri));
-        return f;
+        Context context = getContext();
+        if (context == null || uri == null) throw new FileNotFoundException(String.valueOf(uri));
+        try {
+            return LogPath.resolve(dir(context), uri.getPathSegments());
+        } catch (FileNotFoundException e) {
+            throw new FileNotFoundException(String.valueOf(uri));
+        }
     }
 
     @Override

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -288,6 +289,225 @@ func TestDeviceIdentityConcurrentInit(t *testing.T) {
 		}
 		if *results[i] != *results[0] {
 			t.Fatalf("worker %d diverged: got %+v want %+v", i, *results[i], *results[0])
+		}
+	}
+}
+
+func TestDeviceIdentityRejectsSymlinksAndSpecialFiles(t *testing.T) {
+	t.Run("external leaf symlink", func(t *testing.T) {
+		root := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside-id")
+		if err := os.WriteFile(outside, []byte("serial=OUTSIDE\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(root, deviceIdentityRelPath)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, dst); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadDeviceIdentity(root); err == nil {
+			t.Fatal("loadDeviceIdentity followed external symlink")
+		}
+		if _, err := ensureDeviceIdentity(root); err == nil {
+			t.Fatal("ensureDeviceIdentity followed external symlink")
+		}
+		got, err := os.ReadFile(outside)
+		if err != nil || string(got) != "serial=OUTSIDE\n" {
+			t.Fatalf("outside target modified: %q err=%v", got, err)
+		}
+	})
+
+	t.Run("relative in-root leaf symlink", func(t *testing.T) {
+		root := t.TempDir()
+		id, err := generateDeviceIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(root, "private/var/db/idroid/real-id")
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, id.marshal(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(root, deviceIdentityRelPath)
+		if err := os.Symlink("real-id", dst); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadDeviceIdentity(root); err == nil {
+			t.Fatal("loadDeviceIdentity followed relative in-root symlink")
+		}
+		if _, err := ensureDeviceIdentity(root); err == nil {
+			t.Fatal("ensureDeviceIdentity followed relative in-root symlink")
+		}
+	})
+
+	t.Run("relative in-root parent symlink", func(t *testing.T) {
+		root := t.TempDir()
+		other := filepath.Join(root, "private/var/db/other")
+		if err := os.MkdirAll(other, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("other", filepath.Join(root, "private/var/db/idroid")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ensureDeviceIdentity(root); err == nil {
+			t.Fatal("ensureDeviceIdentity followed relative in-root parent symlink")
+		}
+		if entries, err := os.ReadDir(other); err != nil || len(entries) != 0 {
+			t.Fatalf("files created through symlinked parent: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("external parent symlink", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		parent := filepath.Join(root, "private/var/db")
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(parent, "idroid")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ensureDeviceIdentity(root); err == nil {
+			t.Fatal("ensureDeviceIdentity followed external parent symlink")
+		}
+		if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+			t.Fatalf("files created outside root: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("lock symlink", func(t *testing.T) {
+		root := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "lock-target")
+		if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(root, deviceIdentityLockRelPath)
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, lockPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ensureDeviceIdentity(root); err == nil {
+			t.Fatal("ensureDeviceIdentity followed symlinked lock file")
+		}
+		if got, err := os.ReadFile(outside); err != nil || string(got) != "keep" {
+			t.Fatalf("lock target changed: %q err=%v", got, err)
+		}
+	})
+
+	t.Run("fifo rejected without blocking", func(t *testing.T) {
+		root := t.TempDir()
+		dst := filepath.Join(root, deviceIdentityRelPath)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(dst, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		if _, err := loadDeviceIdentity(root); err == nil {
+			t.Fatal("loadDeviceIdentity accepted FIFO")
+		}
+		if _, err := ensureDeviceIdentity(root); err == nil {
+			t.Fatal("ensureDeviceIdentity accepted FIFO")
+		}
+	})
+
+	t.Run("size boundary", func(t *testing.T) {
+		root := t.TempDir()
+		id, err := generateDeviceIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(root, deviceIdentityRelPath)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		base := id.marshal()
+		exact := append(append([]byte(nil), base...), bytes.Repeat([]byte("\n"), maxDeviceIdentityBytes-len(base))...)
+		if len(exact) != maxDeviceIdentityBytes {
+			t.Fatalf("exact len = %d", len(exact))
+		}
+		if err := os.WriteFile(dst, exact, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := loadDeviceIdentity(root)
+		if err != nil || got == nil || *got != *id {
+			t.Fatalf("exact boundary load failed: got=%+v err=%v", got, err)
+		}
+		over := append(exact, '\n')
+		if err := os.WriteFile(dst, over, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadDeviceIdentity(root); err == nil {
+			t.Fatal("loadDeviceIdentity accepted oversized file")
+		}
+		if _, err := ensureDeviceIdentity(root); err == nil {
+			t.Fatal("ensureDeviceIdentity replaced oversized file")
+		}
+		fi, err := os.Lstat(dst)
+		if err != nil || fi.Size() != int64(len(over)) {
+			t.Fatalf("oversized file was modified: fi=%v err=%v", fi, err)
+		}
+	})
+}
+
+func TestDeviceIdentityPreserves0644UnderUmask0077(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+
+	root := t.TempDir()
+	if _, err := ensureDeviceIdentity(root); err != nil {
+		t.Fatalf("ensureDeviceIdentity failed: %v", err)
+	}
+	for _, rel := range []string{deviceIdentityRelPath, deviceIdentityLockRelPath} {
+		fi, err := os.Lstat(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("lstat %s: %v", rel, err)
+		}
+		if got := fi.Mode().Perm(); got != 0o644 {
+			t.Fatalf("%s perm = %#o, want 0644", rel, got)
+		}
+	}
+}
+
+func TestDeviceIdentityConcurrentMalformedRecovery(t *testing.T) {
+	const rounds = 20
+	const workers = 16
+	for round := range rounds {
+		root := t.TempDir()
+		dst := filepath.Join(root, deviceIdentityRelPath)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte("corrupt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		results := make([]*deviceIdentity, workers)
+		errs := make([]error, workers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				results[idx], errs[idx] = ensureDeviceIdentity(root)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i := range workers {
+			if errs[i] != nil {
+				t.Fatalf("round %d worker %d failed: %v", round, i, errs[i])
+			}
+			if *results[i] != *results[0] {
+				t.Fatalf("round %d worker %d diverged: got %+v want %+v", round, i, *results[i], *results[0])
+			}
 		}
 	}
 }

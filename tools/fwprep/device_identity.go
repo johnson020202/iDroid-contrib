@@ -8,8 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 const (
 	deviceIdentityRelPath     = "private/var/db/idroid/device-identity"
 	deviceIdentityLockRelPath = "private/var/db/idroid/.device-identity.lock"
+	maxDeviceIdentityBytes    = 64 << 10
 	serialFirstAlphabet       = "CDFGHJKMNP"
 	serialAlphabet            = "0123456789ACDEFGHJKLMNPQRTUVWXYZ"
 )
@@ -307,18 +309,274 @@ func parseDeviceIdentity(raw []byte) (*deviceIdentity, error) {
 	return &id, nil
 }
 
+func identityParentChain(relPath string) ([]string, error) {
+	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "\\") {
+		return nil, fmt.Errorf("invalid guest identity path %q", relPath)
+	}
+	parts := strings.Split(relPath, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return nil, fmt.Errorf("invalid guest identity path %q", relPath)
+		}
+	}
+	parents := make([]string, 0, len(parts)-1)
+	cur := ""
+	for _, p := range parts[:len(parts)-1] {
+		if cur == "" {
+			cur = p
+		} else {
+			cur += "/" + p
+		}
+		parents = append(parents, cur)
+	}
+	return parents, nil
+}
+
+// checkRootPathNoSymlink inspects every parent directory and the leaf inside guest with
+// Lstat so neither external nor relative in-root symlinks are followed (os.Root.OpenFile
+// still resolves relative in-root leaf symlinks even with O_NOFOLLOW).
+func checkRootPathNoSymlink(guest *os.Root, relPath string, allowMissing bool) (os.FileInfo, error) {
+	parents, err := identityParentChain(relPath)
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range parents {
+		info, err := guest.Lstat(dir)
+		if err != nil {
+			if os.IsNotExist(err) && allowMissing {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing symlink directory %s", dir)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("path component is not a directory: %s", dir)
+		}
+	}
+	info, err := guest.Lstat(relPath)
+	if err != nil {
+		if os.IsNotExist(err) && allowMissing {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink %s", relPath)
+	}
+	return info, nil
+}
+
+func mkdirAllInRoot(guest *os.Root, relDir string, perm os.FileMode) error {
+	dirs, err := identityParentChain(relDir + "/_")
+	if err != nil {
+		return err
+	}
+	for _, dir := range dirs {
+		info, err := guest.Lstat(dir)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			if mkErr := guest.Mkdir(dir, perm); mkErr != nil && !os.IsExist(mkErr) {
+				return mkErr
+			}
+			info, err = guest.Lstat(dir)
+			if err != nil {
+				return err
+			}
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink directory %s", dir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("path component is not a directory: %s", dir)
+		}
+	}
+	return nil
+}
+
+func readDeviceIdentityInRoot(guest *os.Root) ([]byte, bool, error) {
+	for range 8 {
+		info, err := checkRootPathNoSymlink(guest, deviceIdentityRelPath, false)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, false, fmt.Errorf("device identity is not a regular file: %s", deviceIdentityRelPath)
+		}
+		if info.Size() > maxDeviceIdentityBytes {
+			return nil, false, fmt.Errorf("device identity exceeds %d bytes: %s", maxDeviceIdentityBytes, deviceIdentityRelPath)
+		}
+		f, err := guest.OpenFile(deviceIdentityRelPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, false, err
+		}
+		finfo, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, false, err
+		}
+		if !finfo.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, false, fmt.Errorf("device identity is not a regular file: %s", deviceIdentityRelPath)
+		}
+		if !os.SameFile(info, finfo) {
+			_ = f.Close()
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxDeviceIdentityBytes+1))
+		_ = f.Close()
+		if err != nil {
+			return nil, false, err
+		}
+		if len(raw) > maxDeviceIdentityBytes {
+			return nil, false, fmt.Errorf("device identity exceeds %d bytes: %s", maxDeviceIdentityBytes, deviceIdentityRelPath)
+		}
+		return raw, true, nil
+	}
+	return nil, false, fmt.Errorf("device identity changed while opening: %s", deviceIdentityRelPath)
+}
+
+func openLockFileInRoot(guest *os.Root) (*os.File, error) {
+	// Use O_CREATE|O_EXCL followed by an O_RDWR open on EEXIST instead of concurrent
+	// O_CREATE|O_NOFOLLOW, which can spuriously return ENOENT under Darwin/APFS.
+	for range 8 {
+		info, err := checkRootPathNoSymlink(guest, deviceIdentityLockRelPath, true)
+		if err != nil {
+			return nil, err
+		}
+		var f *os.File
+		if info == nil {
+			f, err = guest.OpenFile(deviceIdentityLockRelPath, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
+			if os.IsExist(err) || os.IsNotExist(err) {
+				continue
+			}
+			if err == nil {
+				if chErr := f.Chmod(0o644); chErr != nil {
+					_ = f.Close()
+					return nil, chErr
+				}
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("device identity lock is not a regular file: %s", deviceIdentityLockRelPath)
+			}
+			f, err = guest.OpenFile(deviceIdentityLockRelPath, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if os.IsNotExist(err) {
+				continue
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		finfo, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if !finfo.Mode().IsRegular() || (info != nil && !os.SameFile(info, finfo)) {
+			f.Close()
+			return nil, fmt.Errorf("device identity lock changed while opening: %s", deviceIdentityLockRelPath)
+		}
+		return f, nil
+	}
+	return nil, fmt.Errorf("could not open device identity lock: %s", deviceIdentityLockRelPath)
+}
+
+// writeIdentityAtomicInRoot writes data to a random temporary sibling and renames it into
+// place inside the pinned guest root. Assumes offline guest preparation.
+func writeIdentityAtomicInRoot(guest *os.Root, relPath string, data []byte, perm os.FileMode) error {
+	info, err := checkRootPathNoSymlink(guest, relPath, true)
+	if err != nil {
+		return err
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("device identity is not a regular file: %s", relPath)
+	}
+	dir := path.Dir(relPath)
+	var (
+		tmpRel string
+		tmp    *os.File
+	)
+	for range 16 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		tmpRel = path.Join(dir, fmt.Sprintf(".device-identity-%x.tmp", rnd))
+		tmp, err = guest.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, perm)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+	}
+	if tmp == nil {
+		return errors.New("could not create temporary device identity file")
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = guest.Remove(tmpRel)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if n, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	} else if n != len(data) {
+		_ = tmp.Close()
+		return io.ErrShortWrite
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if info, err := checkRootPathNoSymlink(guest, relPath, true); err != nil {
+		return err
+	} else if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("device identity is not a regular file: %s", relPath)
+	}
+	if err := guest.Rename(tmpRel, relPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // loadDeviceIdentity reads the persisted per-installation identity from root, returning
-// (nil, nil) if none has been created yet. Filesystem/permission errors are returned as-is;
-// corrupt content errors wrap errMalformedDeviceIdentity.
+// (nil, nil) if none has been created yet. Symlinks, non-regular files, oversized files,
+// and filesystem/permission errors are returned as-is; corrupt content errors wrap
+// errMalformedDeviceIdentity.
 func loadDeviceIdentity(root string) (*deviceIdentity, error) {
 	if root == "" {
 		return nil, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(root, deviceIdentityRelPath))
+	guest, err := os.OpenRoot(root)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
+		return nil, err
+	}
+	defer guest.Close()
+	raw, exists, err := readDeviceIdentityInRoot(guest)
+	if err != nil || !exists {
 		return nil, err
 	}
 	return parseDeviceIdentity(raw)
@@ -334,9 +592,10 @@ func flockExclusive(fd int) error {
 }
 
 // ensureDeviceIdentity returns the installation's persisted identity under root, creating and
-// atomically persisting a fresh random one if absent or confirmed malformed. Filesystem read
-// errors preserve any existing file and fail cleanly; concurrent first initializers serialize
-// through a lock file and reload the winning identity.
+// atomically persisting a fresh random one if absent or confirmed malformed. Symlinks,
+// non-regular files, oversized files, and filesystem read errors preserve any existing file
+// and fail cleanly; concurrent first initializers serialize through a lock file and reload
+// the winning identity.
 func ensureDeviceIdentity(root string) (*deviceIdentity, error) {
 	if id, err := loadDeviceIdentity(root); err == nil && id != nil {
 		return id, nil
@@ -344,12 +603,25 @@ func ensureDeviceIdentity(root string) (*deviceIdentity, error) {
 		return nil, err
 	}
 
-	dst := filepath.Join(root, deviceIdentityRelPath)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		if mkErr := os.MkdirAll(root, 0o755); mkErr != nil {
+			return nil, mkErr
+		}
+		guest, err = os.OpenRoot(root)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer guest.Close()
+
+	if err := mkdirAllInRoot(guest, path.Dir(deviceIdentityRelPath), 0o755); err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(root, deviceIdentityLockRelPath)
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	lockFile, err := openLockFileInRoot(guest)
 	if err != nil {
 		return nil, err
 	}
@@ -360,17 +632,23 @@ func ensureDeviceIdentity(root string) (*deviceIdentity, error) {
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 
 	// Re-check under the lock so concurrent callers reload the winning identity.
-	if id, err := loadDeviceIdentity(root); err == nil && id != nil {
-		return id, nil
-	} else if err != nil && !errors.Is(err, errMalformedDeviceIdentity) {
+	raw, exists, err := readDeviceIdentityInRoot(guest)
+	if err != nil {
 		return nil, err
+	}
+	if exists {
+		if id, err := parseDeviceIdentity(raw); err == nil {
+			return id, nil
+		} else if !errors.Is(err, errMalformedDeviceIdentity) {
+			return nil, err
+		}
 	}
 
 	id, err := generateDeviceIdentity()
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFileAtomic(dst, id.marshal()); err != nil {
+	if err := writeIdentityAtomicInRoot(guest, deviceIdentityRelPath, id.marshal(), 0o644); err != nil {
 		return nil, err
 	}
 	return id, nil

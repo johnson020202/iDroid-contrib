@@ -743,6 +743,49 @@ int main() {
     if (fd >= 0) close(fd);
   }
 
+  // SuperBlob declared length must bound parse_macho_signature and parse_cdhash_at.
+  {
+    auto cd = build_codedir(0x20400, 2, "com.example.slen", true, "TEAM", true);
+    auto sb_over = build_superblob({{0, cd}});
+    put_be32(sb_over, 4, static_cast<uint32_t>(sb_over.size() + 16));
+    int fd = make_memfd(build_thin_macho(sb_over));
+    cp::ParsedSig sig{};
+    check(fd >= 0 && !cp::parse_macho_signature(fd, &sig),
+          "parse_macho_signature rejects SuperBlob length past datasize");
+    if (fd >= 0) close(fd);
+    cp::free_parsed_sig(&sig);
+
+    fd = make_memfd(sb_over);
+    uint8_t cdhash[20] = {};
+    check(fd >= 0 && !cp::parse_cdhash_at(fd, 0, static_cast<uint32_t>(sb_over.size()), cdhash),
+          "parse_cdhash_at rejects SuperBlob length past sig_size");
+    if (fd >= 0) close(fd);
+
+    auto sb_short_hdr = build_superblob({{0, cd}});
+    put_be32(sb_short_hdr, 4, 8);
+    fd = make_memfd(build_thin_macho(sb_short_hdr));
+    check(fd >= 0 && !cp::parse_macho_signature(fd, &sig),
+          "parse_macho_signature rejects SuperBlob length below header size");
+    if (fd >= 0) close(fd);
+    cp::free_parsed_sig(&sig);
+
+    // Trailing bytes past slen must not be indexed or parsed as slots.
+    auto sb_trail = build_superblob({{0, cd}}, 0, static_cast<uint32_t>(cd.size()));
+    const uint32_t slen = cp::be32(sb_trail.data() + 4);
+    put_be32(sb_trail, 16, slen);
+    memcpy(sb_trail.data() + slen, cd.data(), cd.size());
+    fd = make_memfd(build_thin_macho(sb_trail));
+    check(fd >= 0 && !cp::parse_macho_signature(fd, &sig),
+          "parse_macho_signature rejects slot pointing into trailing bytes past slen");
+    if (fd >= 0) close(fd);
+    cp::free_parsed_sig(&sig);
+
+    fd = make_memfd(sb_trail);
+    check(fd >= 0 && !cp::parse_cdhash_at(fd, 0, static_cast<uint32_t>(sb_trail.size()), cdhash),
+          "parse_cdhash_at rejects slot pointing into trailing bytes past slen");
+    if (fd >= 0) close(fd);
+  }
+
 
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;

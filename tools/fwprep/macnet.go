@@ -131,7 +131,51 @@ func syncMacEthernet(root string) error {
 	return syncMacEthernetWithSource(root, defaultMacIPv4Source)
 }
 
+func rejectRootSymlinkParents(guest *os.Root, relPath string) error {
+	dir := path.Dir(relPath)
+	if dir == "." || dir == "" {
+		return nil
+	}
+	cur := ""
+	for _, part := range strings.Split(dir, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		fi, err := guest.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat %s: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s: symlink parent %q", relPath, cur)
+		}
+	}
+	return nil
+}
+
 func readMacSCPrefs(guest *os.Root) ([]byte, os.FileMode, bool, error) {
+	if err := rejectRootSymlinkParents(guest, macSCPrefsRelPath); err != nil {
+		return nil, 0, false, fmt.Errorf("read %s: %w", macSCPrefsRelPath, err)
+	}
+	// os.Root resolves in-root relative symlinks internally even when O_NOFOLLOW is set,
+	// so verify the leaf component itself is not a symlink before opening.
+	lst, err := guest.Lstat(macSCPrefsRelPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, fmt.Errorf("read %s: %w", macSCPrefsRelPath, err)
+	}
+	if !lst.Mode().IsRegular() {
+		return nil, 0, false, fmt.Errorf("read %s: not a regular file", macSCPrefsRelPath)
+	}
 	f, err := guest.OpenFile(macSCPrefsRelPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -157,7 +201,12 @@ func readMacSCPrefs(guest *os.Root) ([]byte, os.FileMode, bool, error) {
 	return raw, st.Mode().Perm(), true, nil
 }
 
+// writeFileAtomicInRoot assumes offline guest preparation with a stable directory tree
+// between the parent-component symlink check and the rooted rename.
 func writeFileAtomicInRoot(guest *os.Root, relPath string, data []byte, mode os.FileMode) error {
+	if err := rejectRootSymlinkParents(guest, relPath); err != nil {
+		return err
+	}
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return err

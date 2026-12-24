@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -507,6 +508,87 @@ func TestSyncMacEthernetRefusesSymlinksAndNonRegular(t *testing.T) {
 		}
 		if err := syncMacEthernet(root); err == nil {
 			t.Fatal("expected error for FIFO preferences.plist")
+		}
+	})
+
+	t.Run("relative-leaf-symlink", func(t *testing.T) {
+		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+		orig, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(filepath.Dir(path), "real.plist")
+		if err := os.WriteFile(target, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real.plist", path); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncMacEthernet(root); err == nil {
+			t.Fatal("expected error for relative in-root leaf symlink")
+		}
+		if after, err := os.ReadFile(target); err != nil || string(after) != string(orig) {
+			t.Fatalf("in-root symlink target modified: err=%v", err)
+		}
+		if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("relative preferences.plist symlink was replaced: fi=%v err=%v", fi, err)
+		}
+	})
+
+	t.Run("relative-parent-symlink", func(t *testing.T) {
+		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+		orig, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent := filepath.Dir(path)
+		realDir := filepath.Join(filepath.Dir(parent), "RealSystemConfiguration")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realPlist := filepath.Join(realDir, "preferences.plist")
+		if err := os.WriteFile(realPlist, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(parent); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("RealSystemConfiguration", parent); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncMacEthernet(root); err == nil {
+			t.Fatal("expected error for relative in-root parent symlink")
+		}
+		if after, err := os.ReadFile(realPlist); err != nil || string(after) != string(orig) {
+			t.Fatalf("in-root parent symlink target modified: err=%v", err)
+		}
+	})
+
+	t.Run("size-boundary", func(t *testing.T) {
+		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+		base := "<plist><dict/></plist>"
+		exact := []byte(base + strings.Repeat(" ", macSCPrefsMaxBytes-len(base)))
+		if err := os.WriteFile(path, exact, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		guest, err := os.OpenRoot(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer guest.Close()
+		raw, _, ok, err := readMacSCPrefs(guest)
+		if err != nil || !ok || len(raw) != macSCPrefsMaxBytes {
+			t.Fatalf("expected %d-byte plist to be accepted: ok=%v len=%d err=%v", macSCPrefsMaxBytes, ok, len(raw), err)
+		}
+		over := append(exact, ' ')
+		if err := os.WriteFile(path, over, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncMacEthernet(root); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("expected size-limit error for %d-byte plist, got %v", len(over), err)
 		}
 	})
 }

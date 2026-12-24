@@ -5,8 +5,17 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+const (
+	maxRegistryBytes   int64  = 64 << 20
+	maxMigrateExtraIDs uint64 = 3 // optional battery, backlight, and IOBlockStorageDevice
 )
 
 // Reads the subset of OSSerializeBinary emitted by ser.value. Keeping the ordered
@@ -138,7 +147,13 @@ func migrateRegistry(root, dir string) error {
 		if !ok || class != vStr("AppleARMPE") {
 			continue
 		}
-		next := &ids{maxRegistryID(v) + 1}
+		maxID := maxRegistryID(v)
+		extra := append(motionServices(&ids{}), stylusService(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{}))
+		reserve := uint64(len(extra)) + maxMigrateExtraIDs
+		if maxID >= math.MaxUint64-reserve {
+			return fmt.Errorf("registry ID space exhausted")
+		}
+		next := &ids{maxID + 1}
 		battery, names := false, map[value]bool{}
 		for i, service := range services {
 			node, _, _ := registryNodes(service)
@@ -169,7 +184,7 @@ func migrateRegistry(root, dir string) error {
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
-		for _, n := range append(motionServices(&ids{}), stylusService(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{})) {
+		for _, n := range extra {
 			if !names[vStr(n.name)] {
 				n.id = next.take()
 				services = append(services, nodeValue(n))
@@ -209,9 +224,50 @@ func singleFramebufferLayer(v value) {
 }
 
 func readRegistry(path string) (value, error) {
-	b, err := os.ReadFile(path)
+	return readRegistryMax(path, maxRegistryBytes)
+}
+
+func readRegistryMax(path string, maxBytes int64) (value, error) {
+	if path == "" || strings.HasSuffix(path, string(filepath.Separator)) || maxBytes < 4 {
+		return nil, fmt.Errorf("invalid registry path")
+	}
+	base := filepath.Base(path)
+	if base == "." || base == ".." || base == string(filepath.Separator) {
+		return nil, fmt.Errorf("invalid registry path")
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return nil, err
+	}
+	defer root.Close()
+	linfo, err := root.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("registry is not a regular file")
+	}
+	f, err := root.OpenFile(base, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return nil, fmt.Errorf("registry is not a regular file")
+	}
+	if finfo.Size() > maxBytes {
+		return nil, fmt.Errorf("registry exceeds %d bytes", maxBytes)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("registry exceeds %d bytes", maxBytes)
 	}
 	if len(b) < 4 || le.Uint32(b) != 0xd3 {
 		return nil, fmt.Errorf("invalid registry signature")

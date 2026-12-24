@@ -22,6 +22,7 @@
 // XNU's system call table by tools/gen_trap_names.py). Calling them via syscall(2) avoids
 // libc wrappers standing between the invalid pointer and the kernel's EFAULT.
 #define BSD_getlogin 49
+#define BSD_readlink 58
 #define BSD_fcntl 92
 #define BSD_select 93
 #define BSD_utimes 138
@@ -31,6 +32,8 @@
 #define BSD_fstatfs64 346
 #define BSD_getfsstat64 347
 #define BSD_pselect 394
+#define BSD_fsgetpath 427
+#define BSD_readlinkat 473
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -200,6 +203,61 @@ static void check_getattrlistbulk_partial(void) {
   rmdir(dir);
 }
 
+static void check_fsgetpath_and_readlink(void* bad, void* ro) {
+  char path[] = "/tmp/idroid-fsfault-fp-XXXXXX";
+  int fd = mkstemp(path);
+  assert(fd >= 0);
+  close(fd);
+
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                        .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) {
+    uint32_t len;
+    fsid_t fsid;
+    uint64_t ino;
+  } attr;
+  assert(getattrlist(path, &al, &attr, sizeof attr, 0) == 0);
+  fsid_t fs = attr.fsid;
+  uint64_t ino = attr.ino;
+
+  char out[1024];
+  long n = bsd(BSD_fsgetpath, (long)out, sizeof out, (long)&fs, (long)ino, 0, 0);
+  assert(n > 0);
+  errno = 0;
+  assert(bsd(BSD_fsgetpath, (long)out, sizeof out, (long)bad, (long)ino, 0, 0) == -1 &&
+         errno == EFAULT);
+  errno = 0;
+  assert(bsd(BSD_fsgetpath, (long)bad, sizeof out, (long)&fs, (long)ino, 0, 0) == -1 &&
+         errno == EFAULT);
+  errno = 0;
+  assert(bsd(BSD_fsgetpath, (long)ro, sizeof out, (long)&fs, (long)ino, 0, 0) == -1 &&
+         errno == EFAULT);
+  errno = 0;
+  assert(bsd(BSD_fsgetpath, (long)0x7fffff000000ULL, sizeof out, (long)&fs, (long)ino, 0, 0) == -1 &&
+         errno == EFAULT);
+
+  char linkpath[256];
+  snprintf(linkpath, sizeof linkpath, "%s.lnk", path);
+  assert(symlink("target-name", linkpath) == 0);
+  n = bsd(BSD_readlink, (long)linkpath, (long)out, sizeof out, 0, 0, 0);
+  assert(n == (long)strlen("target-name") && memcmp(out, "target-name", (size_t)n) == 0);
+  n = bsd(BSD_readlinkat, AT_FDCWD, (long)linkpath, (long)out, sizeof out, 0, 0);
+  assert(n == (long)strlen("target-name") && memcmp(out, "target-name", (size_t)n) == 0);
+
+  void* bad_bufs[] = {bad, ro, (void*)0x7fffff000000ULL};
+  for (size_t i = 0; i < 3; ++i) {
+    errno = 0;
+    assert(bsd(BSD_readlink, (long)linkpath, (long)bad_bufs[i], 32, 0, 0, 0) == -1 &&
+           errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_readlinkat, AT_FDCWD, (long)linkpath, (long)bad_bufs[i], 32, 0, 0) == -1 &&
+           errno == EFAULT);
+  }
+
+  unlink(linkpath);
+  unlink(path);
+}
+
 int main(void) {
   size_t page = (size_t)getpagesize();
   void* bad = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -211,6 +269,7 @@ int main(void) {
   check_poll_and_select(bad, ro);
   check_getlogin(bad, ro);
   check_getattrlistbulk_partial();
+  check_fsgetpath_and_readlink(bad, ro);
 
   assert(munmap(bad, page) == 0);
   assert(munmap(ro, page) == 0);

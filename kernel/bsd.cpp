@@ -3363,8 +3363,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                               : at_path(static_cast<int64_t>(a[0]), a[1], false, hp);
       if (e) return Sys::fail(e);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
-      return n == B_readlink ? host(readlink(hp, gp<char>(a[1]), a[2]))
-                             : host(readlink(hp, gp<char>(a[2]), a[3]));
+      const uint64_t buf_addr = n == B_readlink ? a[1] : a[2];
+      const uint64_t cap = n == B_readlink ? a[2] : a[3];
+      char target[path::kMax];
+      size_t ask = std::min<uint64_t>(cap, sizeof target);
+      ssize_t r = readlink(hp, target, ask);
+      if (r < 0) return Sys::fail(d::err(errno));
+      if (r > 0 && !copy_out(buf_addr, target, static_cast<size_t>(r)))
+        return Sys::fail(d::EFAULT_);
+      return Sys::ok(static_cast<uint64_t>(r));
     }
     case B_getdirentries64: return do_getdirentries64(a);
     case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
@@ -4357,7 +4364,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fsgetpath_ext: {
       // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
       uint32_t fsid[2];
-      memcpy(fsid, gp<uint8_t>(a[2]), 8);
+      if (!copy_in(fsid, a[2], sizeof fsid)) return Sys::fail(d::EFAULT_);
       const int32_t dev = static_cast<int32_t>(fsid[0]);
       auto matches_live = [&](const char* candidate) {
         char hp[path::kMax];
@@ -4391,7 +4398,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (sandbox::guest_path_denied(known, false)) return Sys::fail(d::EPERM_);
       size_t len = strlen(known) + 1;
       if (len > a[1]) return Sys::fail(d::ENOSPC_);
-      memcpy(gp<char>(a[0]), known, len);
+      if (!copy_out(a[0], known, len)) return Sys::fail(d::EFAULT_);
       return Sys::ok(len);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
@@ -4407,7 +4414,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             return transfer(a[0], true, r);
           case B_recvfrom: case B_recvfrom_nocancel: {
             if (a[3] & 2) return r;  // MSG_PEEK
-            uint64_t plen = (a[4] && a[5] && vm::range_in_guest(a[5], 4)) ? *gp<uint32_t>(a[5]) : 0;
+            uint32_t plen = 0;
+            if (a[4] && a[5]) (void)copy_in(&plen, a[5], sizeof plen);
             return transfer(a[0], false, r, a[4], plen);
           }
           case B_recvmsg: case B_recvmsg_nocancel:

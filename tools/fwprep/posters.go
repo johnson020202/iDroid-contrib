@@ -42,20 +42,43 @@ func quarantineBrokenPosters(root string) error {
 	// store, where PosterBoard would meet them at every boot: go on, and report all failures.
 	var failed []error
 	for _, rel := range found {
-		dir := filepath.Join(root, filepath.FromSlash(rel))
-		role, err := os.ReadFile(filepath.Join(dir, posterRoleFile))
+		dir, ok, err := realDirWithin(root, rel)
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		rolePath := filepath.Join(dir, posterRoleFile)
+		roleInfo, err := os.Lstat(rolePath)
+		if err != nil || !roleInfo.Mode().IsRegular() {
+			continue
+		}
+		role, err := os.ReadFile(rolePath)
 		if err != nil || strings.TrimSpace(string(role)) != ambientPosterRole {
 			continue
 		}
 		// Only a configuration that is there to be loaded: one with its versions.
-		if info, err := os.Stat(filepath.Join(dir, "versions")); err != nil || !info.IsDir() {
+		if info, err := os.Lstat(filepath.Join(dir, "versions")); err != nil || !info.IsDir() {
 			continue
 		}
-		id, err := os.ReadFile(filepath.Join(dir, posterDescIDFile))
-		if err == nil && len(id) > 0 {
-			continue
-		}
-		if err != nil && !os.IsNotExist(err) {
+		idPath := filepath.Join(dir, posterDescIDFile)
+		idInfo, err := os.Lstat(idPath)
+		if err == nil {
+			if !idInfo.Mode().IsRegular() {
+				failed = append(failed, fmt.Errorf("%s: non-regular descriptor identifier", rel))
+				continue
+			}
+			id, rerr := os.ReadFile(idPath)
+			if rerr != nil {
+				failed = append(failed, rerr)
+				continue
+			}
+			if len(id) > 0 {
+				continue
+			}
+		} else if !os.IsNotExist(err) {
 			failed = append(failed, err)
 			continue
 		}
@@ -68,11 +91,39 @@ func quarantineBrokenPosters(root string) error {
 	return errors.Join(failed...)
 }
 
+func ensureRealDirWithin(root, relDir string) (string, error) {
+	cur := root
+	for _, part := range strings.Split(relDir, "/") {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			if err := os.Mkdir(cur, 0o755); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("%s: not a directory", relDir)
+		}
+	}
+	return cur, nil
+}
+
 // moveAsideBrokenPoster keeps the configuration under its UUID in brokenPostersDir, or under
 // UUID.2, UUID.3, ... when that name is taken (the same UUID in another store, or a
 // configuration restored and quarantined again): an earlier copy is never replaced.
 func moveAsideBrokenPoster(root, dir string) error {
-	base := filepath.Join(root, brokenPostersDir, filepath.Base(dir))
+	dstDir, err := ensureRealDirWithin(root, brokenPostersDir)
+	if err != nil {
+		return err
+	}
+	base := filepath.Join(dstDir, filepath.Base(dir))
 	dst := base
 	for n := 2; ; n++ {
 		if _, err := os.Lstat(dst); os.IsNotExist(err) {
@@ -82,5 +133,5 @@ func moveAsideBrokenPoster(root, dir string) error {
 		}
 		dst = fmt.Sprintf("%s.%d", base, n)
 	}
-	return moveReplace(dir, dst)
+	return os.Rename(dir, dst)
 }

@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -834,6 +835,63 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
   return outputs;
 }
 
+#ifndef IDROID_CAMERA_HOST_CLOCK_OVERRIDE
+struct HostCameraClock {
+  uint64_t monotonic_ns;
+  uint64_t guest_host_ns;
+};
+
+static bool read_host_camera_clock(struct HostCameraClock *out) {
+  size_t len = sizeof(*out);
+  return sysctlbyname("kern.idroid.camera_clock", out, &len, NULL, 0) == 0 &&
+         len == sizeof(*out) && out->guest_host_ns > 0;
+}
+#endif
+
+static CMTime camera_frame_pts(int64_t ts, int64_t *first, CMTime *base,
+                               int64_t *last_ns, bool *out_synced) {
+  // The app converts Camera2 timestamps to host CLOCK_MONOTONIC nanoseconds.
+  if (out_synced) *out_synced = false;
+  if (ts > 0) {
+    struct HostCameraClock clk;
+    if (read_host_camera_clock(&clk)) {
+      const uint64_t u = (uint64_t)ts;
+      const uint64_t kMaxLagNs = 1000000000ULL;
+      const uint64_t kMaxLeadNs = 20000000ULL;
+      bool matched = false;
+      int64_t pts_ns = 0;
+      if (u <= clk.monotonic_ns && clk.monotonic_ns - u <= kMaxLagNs) {
+        uint64_t age = clk.monotonic_ns - u;
+        pts_ns = clk.guest_host_ns > age ? (int64_t)(clk.guest_host_ns - age) : 0;
+        matched = true;
+      } else if (u > clk.monotonic_ns && u - clk.monotonic_ns <= kMaxLeadNs) {
+        pts_ns = (int64_t)clk.guest_host_ns;
+        matched = true;
+      }
+      if (matched) {
+        // A matched frame clamped onto an earlier (possibly arrival-anchored)
+        // timestamp no longer reflects true capture time; leave it unsynced so
+        // it cannot pull the preview pacer's min_lag baseline down.
+        bool clamped = (*last_ns >= 0 && pts_ns <= *last_ns);
+        if (clamped) pts_ns = *last_ns + 1;
+        *last_ns = pts_ns;
+        if (out_synced) *out_synced = !clamped;
+        return CMTimeMake(pts_ns, 1000000000);
+      }
+    }
+  }
+  if (!*first) {
+    *first = ts;
+    *base = CMClockGetTime(CMClockGetHostTimeClock());
+  }
+  CMTime pts = CMTimeAdd(*base, CMTimeMake(ts - *first, 1000000000));
+  CMTime scaled = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default);
+  int64_t pts_ns = scaled.value;
+  if (*last_ns >= 0 && pts_ns <= *last_ns) pts_ns = *last_ns + 1;
+  *last_ns = pts_ns;
+  return CMTimeMake(pts_ns, 1000000000);
+}
+
 static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   NSArray *outputs = nil;
   struct NV12Scratch scratch = {0};
@@ -864,6 +922,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
                           (size_t)sizes[1].width * sizes[1].height);
     buf = malloc(8 + capacity * 3 / 2);
     int64_t first = 0;
+    int64_t last_ns = -1;
     CMTime base = kCMTimeInvalid;
     // The viewfinder and recorder both retain buffers from this continuous output.
     // Bound the backlog without limiting individual still requests.
@@ -906,11 +965,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         if (!active) break;
         int64_t ts;
         memcpy(&ts, buf, sizeof(ts));
-        if (!first) {
-          first = ts;
-          base = CMClockGetTime(CMClockGetHostTimeClock());
-        }
-        CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
+        bool synced = false;
+        CMTime pts = camera_frame_pts(ts, &first, &base, &last_ns, &synced);
         NSDictionary *limits = captureLimits;
         if (tag == 0) {
           NSDictionary *startupLimits = highFps ? startupLimits60 : startupLimits30;
@@ -976,6 +1032,10 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
                                 (CFTypeRef)metadata,
                                 kCVAttachmentMode_ShouldPropagate);
+          if (synced)
+            CVBufferSetAttachment(pixel, CFSTR("iDroidCameraHostClockSynced"),
+                                  kCFBooleanTrue,
+                                  kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
           if (output == outputs.firstObject)
             count++;

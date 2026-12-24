@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
+#import "base.h"
 
 // The D27 camera graph uses this helper to copy timing and sample metadata when
 // a node replaces an image. It also updates the caller's cached format description.
@@ -16,9 +17,7 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
   CVPixelBufferPoolRef _pool;
   CMVideoFormatDescriptionRef _format;
   size_t _width, _height;
-  double _lastPreview;
-  double _lastPts;
-  double _frameInterval;
+  struct CameraPreviewPacer _pacer;
 }
 - (BOOL)shouldSkipPreview:(CMSampleBufferRef)sample;
 - (CMSampleBufferRef)copyPreview:(CMSampleBufferRef)sample image:(CVPixelBufferRef)source;
@@ -57,19 +56,22 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
 
 @implementation IDroidPreviewConverter
 - (BOOL)shouldSkipPreview:(CMSampleBufferRef)sample {
-  // The provider timestamps frames against the host clock. If the queue is
-  // several frames behind, keep updating the viewfinder as it catches up.
+  // The provider timestamps frames against the host capture clock, so measure
+  // excess queue delay above the stream's minimum observed synchronized latency.
   double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
   double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-  if (_lastPts > 0.0 && pts > _lastPts && pts - _lastPts < 0.2) {
-    double dt = pts - _lastPts;
-    _frameInterval = _frameInterval > 0.0 ? (_frameInterval * 0.75 + dt * 0.25) : dt;
+  CFTypeRef flag = CMGetAttachment(sample, CFSTR("iDroidCameraHostClockSynced"), NULL);
+  CFTypeRef copiedFlag = NULL;
+  if (!flag) {
+    CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+    if (image) {
+      copiedFlag = CVBufferCopyAttachment(image, CFSTR("iDroidCameraHostClockSynced"), NULL);
+      flag = copiedFlag;
+    }
   }
-  _lastPts = pts;
-  double cadence = (_frameInterval > 0.010 && _frameInterval < 0.025) ? 0.030 : 0.060;
-  if (now - pts > 0.100 && now - _lastPreview < cadence) return YES;
-  _lastPreview = now;
-  return NO;
+  bool synced = (flag == kCFBooleanTrue);
+  if (copiedFlag) CFRelease(copiedFlag);
+  return camera_should_skip_preview(now, pts, synced, &_pacer);
 }
 
 - (CMSampleBufferRef)copyPreview:(CMSampleBufferRef)sample image:(CVPixelBufferRef)source {

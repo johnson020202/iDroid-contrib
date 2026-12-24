@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // On macOS: clang tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia
 //   -framework CoreVideo -framework Accelerate -o /tmp/camera-outputs && /tmp/camera-outputs
+#define IDROID_CAMERA_HOST_CLOCK_OVERRIDE
+#include <stdbool.h>
+#include <stdint.h>
+struct HostCameraClock {
+  uint64_t monotonic_ns;
+  uint64_t guest_host_ns;
+};
+static bool mock_clock_enabled;
+static struct HostCameraClock mock_clock;
+static bool read_host_camera_clock(struct HostCameraClock *out) {
+  if (!mock_clock_enabled) return false;
+  *out = mock_clock;
+  return true;
+}
+#import "../../guest/camera/base.h"
 #import "../../guest/camera/provider.m"
 #include <assert.h>
 
@@ -219,6 +234,131 @@ static void test_zero_timestamps(void) {
   stream_dispose(stream);
 }
 
+static void test_host_clock_sync(void) {
+  mock_clock_enabled = true;
+  mock_clock.monotonic_ns = 400000000000ULL;
+  mock_clock.guest_host_ns = 100000000000ULL;
+  int64_t first = 0, last_ns = -1;
+  CMTime base = kCMTimeInvalid;
+  bool synced = false;
+
+  // 1. CLOCK_MONOTONIC timestamp 45 ms before monotonic_ns -> guest_host_ns - 45 ms.
+  CMTime p1 = camera_frame_pts((int64_t)(mock_clock.monotonic_ns - 45000000ULL),
+                               &first, &base, &last_ns, &synced);
+  assert(synced);
+  assert(CMTimeCompare(p1, CMTimeMake((int64_t)(mock_clock.guest_host_ns - 45000000ULL),
+                                      1000000000)) == 0);
+
+  // 2. Small forward lead (<= 20 ms) clamps to guest_host_ns.
+  CMTime p2 = camera_frame_pts((int64_t)(mock_clock.monotonic_ns + 5000000ULL),
+                               &first, &base, &last_ns, &synced);
+  assert(synced);
+  assert(CMTimeCompare(p2, CMTimeMake((int64_t)mock_clock.guest_host_ns,
+                                      1000000000)) == 0);
+
+  // 3. Repeated / slightly-earlier timestamp stays strictly monotonic and is marked unsynced
+  // because clamping replaces its true capture time.
+  CMTime p3 = camera_frame_pts((int64_t)(mock_clock.monotonic_ns - 46000000ULL),
+                               &first, &base, &last_ns, &synced);
+  assert(!synced);
+  assert(CMTimeCompare(p3, p2) > 0);
+  assert(p3.value == p2.value + 1);
+
+  // 4. Out-of-window timestamp (e.g. UNKNOWN HAL epoch) falls back to relative host anchoring.
+  int64_t fb_first = 0, fb_last = -1;
+  CMTime fb_base = kCMTimeInvalid;
+  CMTime before = CMClockGetTime(CMClockGetHostTimeClock());
+  CMTime p4 = camera_frame_pts(1000000000LL, &fb_first, &fb_base, &fb_last, &synced);
+  CMTime after = CMClockGetTime(CMClockGetHostTimeClock());
+  assert(!synced);
+  assert(fb_first == 1000000000LL);
+  assert(CMTimeCompare(p4, before) >= 0 && CMTimeCompare(p4, after) <= 0);
+  assert(fb_last == p4.value);
+
+  // 5. Crossing the 1.0 s lag threshold in both directions keeps PTS strictly increasing.
+  CMTime real_now = CMClockGetTime(CMClockGetHostTimeClock());
+  uint64_t host_now_ns = (uint64_t)CMTimeConvertScale(
+      real_now, 1000000000, kCMTimeRoundingMethod_Default).value;
+  mock_clock.guest_host_ns = host_now_ns;
+  int64_t cross_first = 0, cross_last = -1;
+  CMTime cross_base = kCMTimeInvalid;
+  CMTime c1 = camera_frame_pts((int64_t)(mock_clock.monotonic_ns - 50000000ULL),
+                               &cross_first, &cross_base, &cross_last, &synced);
+  assert(synced);
+  CMTime c2 = camera_frame_pts((int64_t)(mock_clock.monotonic_ns - 1500000000ULL),
+                               &cross_first, &cross_base, &cross_last, &synced);
+  assert(!synced);
+  // Advance the mock guest clock past the fallback timestamp as real wall time does,
+  // verifying recovery produces a genuinely synchronized (unclamped) PTS.
+  mock_clock.guest_host_ns = (uint64_t)cross_last + 20000000ULL;
+  CMTime c3 = camera_frame_pts((int64_t)(mock_clock.monotonic_ns - 10000000ULL),
+                               &cross_first, &cross_base, &cross_last, &synced);
+  assert(synced);
+  assert(CMTimeCompare(c2, c1) > 0 && CMTimeCompare(c3, c2) > 0);
+  assert(cross_last == c3.value);
+
+  // 6a. Arrival-anchored startup frame (synced=false, lag ~1 ms) must NOT pin min_lag
+  // or cause steady 120 ms synchronized frames to skip alternate frames at 30 fps.
+  struct CameraPreviewPacer startup = {0};
+  assert(!camera_should_skip_preview(1.001, 1.000, false, &startup));
+  assert(!startup.has_min);
+  int startup_skipped = 0;
+  for (int i = 1; i <= 12; ++i) {
+    double pts = 1.000 + i * 0.033;
+    double now = pts + 0.120;
+    if (camera_should_skip_preview(now, pts, true, &startup)) startup_skipped++;
+  }
+  assert(startup_skipped == 0);
+  assert(startup.has_min && startup.min_lag > 0.115 && startup.min_lag < 0.125);
+
+  // 6b. Preview pacer baseline uses minimum synchronized lag so sustained backlog skips frames.
+  struct CameraPreviewPacer pacer = {0};
+  assert(!camera_should_skip_preview(1.020, 1.000, true, &pacer));
+  int skipped = 0;
+  for (int i = 1; i <= 12; ++i) {
+    double pts = 1.000 + i * 0.033;
+    double now = pts + 0.180;
+    if (camera_should_skip_preview(now, pts, true, &pacer)) skipped++;
+  }
+  assert(skipped > 0);
+  assert(pacer.min_lag < 0.025);
+
+  // 6c. A matched frame clamped onto an earlier arrival-anchored frame stays unsynced
+  // so it cannot poison min_lag and halve preview cadence.
+  struct HostCameraClock saved_clock = mock_clock;
+  CMTime anchor_now = CMClockGetTime(CMClockGetHostTimeClock());
+  uint64_t anchor_ns = (uint64_t)CMTimeConvertScale(
+      anchor_now, 1000000000, kCMTimeRoundingMethod_Default).value;
+  mock_clock.monotonic_ns = 500000000000ULL;
+  mock_clock.guest_host_ns = anchor_ns;
+  int64_t clamp_first = 0, clamp_last = -1;
+  CMTime clamp_base = kCMTimeInvalid;
+  CMTime f_fb = camera_frame_pts(1000000000LL, &clamp_first, &clamp_base, &clamp_last, &synced);
+  assert(!synced);
+  CMTime f_clamped = camera_frame_pts((int64_t)(mock_clock.monotonic_ns - 120000000ULL),
+                                      &clamp_first, &clamp_base, &clamp_last, &synced);
+  assert(!synced);
+  assert(CMTimeCompare(f_clamped, f_fb) > 0 && f_clamped.value == f_fb.value + 1);
+  struct CameraPreviewPacer clamp_pacer = {0};
+  double clamped_pts = CMTimeGetSeconds(f_clamped);
+  assert(!camera_should_skip_preview(clamped_pts + 0.001, clamped_pts, synced, &clamp_pacer));
+  assert(!clamp_pacer.has_min);
+  mock_clock = saved_clock;
+
+  // 6d. 60 fps stream keeps the tighter 30 ms preview cadence under sustained backlog.
+  struct CameraPreviewPacer pacer60 = {0};
+  assert(!camera_should_skip_preview(1.020, 1.000, true, &pacer60));
+  int skipped60 = 0;
+  for (int i = 1; i <= 12; ++i) {
+    double pts = 1.000 + i * (1.0 / 60.0);
+    double now = pts + 0.180;
+    if (camera_should_skip_preview(now, pts, true, &pacer60)) skipped60++;
+  }
+  assert(skipped60 > 0 && skipped60 < 12);
+
+  mock_clock_enabled = false;
+}
+
 static void test_bgra_output(bool native) {
   init_stream();
   CFTypeRef stream = CFSTR("bgra");
@@ -298,6 +438,7 @@ int main(void) {
     test_bgra_output(false);
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
-    puts("camera: NV12 and BGRA outputs, zero and nonzero source times, reopen: OK");
+    test_host_clock_sync();
+    puts("camera: NV12 and BGRA outputs, zero and nonzero source times, reopen, host clock sync: OK");
   }
 }

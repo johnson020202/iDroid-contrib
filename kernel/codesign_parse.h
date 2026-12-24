@@ -321,10 +321,19 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
             uint32_t slen = be32(blob + 4);
             if (slen >= 12 && slen <= datasize) {
               const bool sb_ok = !keep_superblob || replace_blob(&s->superblob, &s->superblob_len, blob, slen);
-              if (sb_ok) {
-                s->superblob_file_off = base + dataoff;
-                if (!keep_superblob) s->superblob_len = slen;
+              if (!sb_ok) {
+                free(blob);
+                off += csz;
+                continue;
               }
+              s->superblob_file_off = base + dataoff;
+              if (!keep_superblob) s->superblob_len = slen;
+              s->cd_pending = false;
+              s->cd_off = 0;
+              s->cd_len = 0;
+              s->cd_file_off = 0;
+              s->has_cdhash = false;
+              memset(s->cdhash, 0, sizeof s->cdhash);
               uint32_t count = be32(blob + 8);
               uint32_t max_count = (slen - 12) / 8;
               if (count > max_count) count = max_count;
@@ -350,7 +359,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
                     ok = true;
                   }
                   if (htype == 2 && !best_sha256) {
-                    if (!eager_cdhash && sb_ok && boff <= s->superblob_len &&
+                    if (!eager_cdhash && boff <= s->superblob_len &&
                         blen <= s->superblob_len - boff) {
                       s->cd_off = boff;
                       s->cd_len = blen;

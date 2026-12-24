@@ -523,7 +523,7 @@ public final class SileoBootstrapTest {
             //    alternating /./ prefixes normalize the same as hardlink targets.
             File linkDest = Files.createTempDirectory(tmp, "linkdest").toFile();
             ByteArrayOutputStream linkTar = new ByteArrayOutputStream();
-            writeTarEntry(linkTar, "/./.", 0755, (byte) '5', null, null);
+            writeTarEntry(linkTar, "/./.", 0700, (byte) '5', null, null);
             writeTarEntry(linkTar, "/./self.txt", 0644, (byte) '0', null,
                     "keep-self".getBytes(StandardCharsets.UTF_8));
             writeTarEntry(linkTar, "self.txt", 0644, (byte) '1', "self.txt", null);
@@ -536,8 +536,19 @@ public final class SileoBootstrapTest {
             writeTarEntry(linkTar, "realdir/sym-replace", 0777, (byte) '2', "item.txt", null);
             writeTarEntry(linkTar, "realdir/sym-replace", 0644, (byte) '1', "realdir/item.txt", null);
             linkTar.write(new byte[1024]);
+            java.util.List<String> modePaths = new java.util.ArrayList<>();
+            boolean[] sawDir0700 = {false};
             SileoBootstrap.extractTar(new ByteArrayInputStream(linkTar.toByteArray()), linkDest,
-                    SileoBootstrap::setPosixMode);
+                    (file, mode, dir) -> {
+                        modePaths.add(file.getPath());
+                        if (dir && mode == 0700) sawDir0700[0] = true;
+                        SileoBootstrap.setPosixMode(file, mode, dir);
+                    });
+            String expectedSelf = new File(linkDest, "self.txt.new").getPath();
+            check(!sawDir0700[0]
+                    && modePaths.contains(expectedSelf)
+                    && !modePaths.contains(new File(linkDest, "./self.txt.new").getPath()),
+                    "alternating /./ prefixes are normalized before resolving dst: " + modePaths);
             check("keep-self".equals(new String(
                     SileoBootstrap.readAll(new File(linkDest, "self.txt")), StandardCharsets.UTF_8)),
                     "self-hardlink preserves existing file and normalizes /./ prefix");

@@ -125,17 +125,38 @@ func tvGraphics(from, to string) error {
 
 // replaceFile gives the file these contents, whole or not at all.
 func replaceFile(path string, b []byte, mode fs.FileMode) error {
-	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, b) {
-		return os.Chmod(path, mode)
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, b) {
+			return os.Chmod(path, mode)
+		}
 	}
 	tmp := path + ".new"
-	if err := os.WriteFile(tmp, b, mode); err != nil {
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // retarget changes the platform a thin 64-bit Mach-O is built for, in place, and makes its ad
@@ -145,19 +166,34 @@ func retarget(b []byte, from, to uint32, info []byte) error {
 	if err != nil {
 		return err
 	}
+	if f.Magic != macho.Magic64 || f.ByteOrder != binary.LittleEndian {
+		return fmt.Errorf("not a 64-bit little-endian Mach-O")
+	}
 	le := binary.LittleEndian
 	at, changed, sig := 32, -1, []byte(nil)
 	for _, l := range f.Loads {
 		raw := l.Raw()
+		if len(raw) < 8 {
+			return fmt.Errorf("truncated load command")
+		}
 		switch le.Uint32(raw) {
 		case lcBuildVersion:
-			if len(raw) < 24 || le.Uint32(raw[8:]) != from || changed >= 0 {
-				return fmt.Errorf("built for platform %d, not %d", le.Uint32(raw[8:]), from)
+			if len(raw) < 24 || changed >= 0 {
+				return fmt.Errorf("malformed build version load command")
+			}
+			if got := le.Uint32(raw[8:]); got != from {
+				return fmt.Errorf("built for platform %d, not %d", got, from)
+			}
+			if at+12 > len(b) {
+				return fmt.Errorf("build version out of the file")
 			}
 			changed = at + 8
 		case lcCodeSignature:
+			if len(raw) < 16 {
+				return fmt.Errorf("truncated code signature load command")
+			}
 			off, size := uint64(le.Uint32(raw[8:])), uint64(le.Uint32(raw[12:]))
-			if off+size > uint64(len(b)) {
+			if off > uint64(len(b)) || size > uint64(len(b))-off {
 				return fmt.Errorf("signature out of the file")
 			}
 			sig = b[off : off+size]
@@ -179,8 +215,13 @@ func resign(b, sig []byte, changed int, info []byte) error {
 	if len(sig) < 12 || be.Uint32(sig) != csSuperBlob {
 		return bad
 	}
+	slen := int(be.Uint32(sig[4:]))
+	if slen < 12 || slen > len(sig) {
+		return bad
+	}
+	sig = sig[:slen]
 	count, found := int(be.Uint32(sig[8:])), false
-	if count > 16 || len(sig) < 12+8*count {
+	if count > 16 || count > (len(sig)-12)/8 {
 		return bad
 	}
 	for i := range count {
@@ -192,12 +233,18 @@ func resign(b, sig []byte, changed int, info []byte) error {
 		if be.Uint32(cd) != csCodeDirectory {
 			continue // the requirements, or the empty CMS signature of an ad hoc one
 		}
-		if len(cd) < 44 {
+		cdLen := int(be.Uint32(cd[4:]))
+		if cdLen < 44 || cdLen > len(cd) {
 			return bad
 		}
+		cd = cd[:cdLen]
 		found = true
 		hashes, special, code := int(be.Uint32(cd[16:])), int(be.Uint32(cd[24:])), int(be.Uint32(cd[28:]))
-		limit, size, page := int(be.Uint32(cd[32:])), int(cd[36]), 1<<cd[39]
+		limit, size, pageShift := int(be.Uint32(cd[32:])), int(cd[36]), cd[39]
+		if pageShift == 0 || pageShift > 30 {
+			return bad
+		}
+		page := 1 << pageShift
 		var h hash.Hash
 		switch cd[37] {
 		case 1:
@@ -207,14 +254,20 @@ func resign(b, sig []byte, changed int, info []byte) error {
 		default:
 			return fmt.Errorf("signature of hash type %d", cd[37])
 		}
+		if size <= 0 || size > h.Size() || changed < 0 {
+			return bad
+		}
 		n := changed / page
-		if limit > len(b) || n >= code || size > h.Size() || hashes < 44 || hashes+code*size > len(cd) {
+		pageStart := int64(n) * int64(page)
+		if int64(limit) > int64(len(b)) || pageStart >= int64(limit) || n >= code ||
+			int64(hashes) < 44 || int64(hashes)+int64(code)*int64(size) > int64(len(cd)) {
 			return bad
 		}
-		if info != nil && (special < csInfoSlot || hashes-csInfoSlot*size < 44) {
+		if info != nil && (special < csInfoSlot || int64(hashes)-int64(csInfoSlot)*int64(size) < 44) {
 			return bad
 		}
-		h.Write(b[n*page : min((n+1)*page, limit)])
+		pageEnd := min(pageStart+int64(page), int64(limit))
+		h.Write(b[pageStart:pageEnd])
 		copy(cd[hashes+n*size:][:size], h.Sum(nil))
 		if info != nil {
 			h.Reset()

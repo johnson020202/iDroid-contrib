@@ -189,3 +189,125 @@ func TestTVBinary(t *testing.T) {
 		t.Error("retry did not install upgraded binary")
 	}
 }
+
+func TestRetargetMalformedInputs(t *testing.T) {
+	info := []byte("<plist><string>AppleTVOS</string></plist>")
+	const page = 4096
+	le, be := binary.LittleEndian, binary.BigEndian
+
+	makeTruncCmd := func(cmd, cmdsize uint32) []byte {
+		b := make([]byte, page)
+		for i, v := range []uint32{macho.Magic64, uint32(macho.CpuArm64), 2, uint32(macho.TypeBundle), 1, cmdsize, 0, 0,
+			cmd, cmdsize, 0, 0} {
+			le.PutUint32(b[4*i:], v)
+		}
+		return b
+	}
+
+	// Truncated LC_BUILD_VERSION and LC_CODE_SIGNATURE must return errors, not panic.
+	if err := retarget(makeTruncCmd(lcBuildVersion, 8), platformWatchOS, platformTVOS, info); err == nil {
+		t.Error("expected error for truncated LC_BUILD_VERSION")
+	}
+	if err := retarget(makeTruncCmd(lcCodeSignature, 12), platformWatchOS, platformTVOS, info); err == nil {
+		t.Error("expected error for truncated LC_CODE_SIGNATURE")
+	}
+
+	// Helper to locate the first CodeDirectory inside signedMachO output.
+	cdOffset := func(b []byte) (int, int) {
+		sigOff := 2 * page
+		return sigOff, sigOff + 28
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(b []byte)
+	}{
+		{
+			name: "pageShift 64 (zero page)",
+			mutate: func(b []byte) {
+				_, cd := cdOffset(b)
+				b[cd+39] = 64
+			},
+		},
+		{
+			name: "pageShift 63 (negative page)",
+			mutate: func(b []byte) {
+				_, cd := cdOffset(b)
+				b[cd+39] = 63
+			},
+		},
+		{
+			name: "codeLimit <= changed",
+			mutate: func(b []byte) {
+				_, cd := cdOffset(b)
+				be.PutUint32(b[cd+32:], 0)
+			},
+		},
+		{
+			name: "hashSize 0",
+			mutate: func(b []byte) {
+				_, cd := cdOffset(b)
+				b[cd+36] = 0
+			},
+		},
+		{
+			name: "SuperBlob length past sig slice",
+			mutate: func(b []byte) {
+				sigOff, _ := cdOffset(b)
+				slen := be.Uint32(b[sigOff+4:])
+				be.PutUint32(b[sigOff+4:], slen+16)
+			},
+		},
+		{
+			name: "CodeDirectory length shorter than slot table",
+			mutate: func(b []byte) {
+				_, cd := cdOffset(b)
+				be.PutUint32(b[cd+4:], 44)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := signedMachO(platformWatchOS, info)
+			tc.mutate(b)
+			if err := retarget(b, platformWatchOS, platformTVOS, info); err == nil {
+				t.Errorf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestReplaceFileRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "target")
+	if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := filepath.Join(dir, "file")
+	if err := os.Symlink(target, dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dst+".new"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := replaceFile(dst, []byte("replacement"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+		t.Errorf("outside target modified: %q, %v", got, err)
+	}
+	fi, err := os.Lstat(dst)
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("dst is not a regular file: %v, %v", fi, err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "replacement" {
+		t.Errorf("dst contents: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(dst + ".new"); !os.IsNotExist(err) {
+		t.Errorf("temp file left behind: %v", err)
+	}
+}

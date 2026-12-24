@@ -28,8 +28,14 @@ public final class InstallJobsTest {
         check(!preview.exists() && !legacyPreview.exists());
 
         // Malformed share keys with path separators or NUL must never escape shares/pending-shares.
-        File outside = new File(home, "outside.txt");
+        InstallJobs badStore = new InstallJobs(new File(home, "bad-keys-home"));
+        File outside = new File(badStore.shares.getParentFile(), "outside.txt");
         write(outside, "keep");
+        check(new File(badStore.shares, "install-" + uuid + "-").mkdirs());
+        File nested = new File(badStore.shares, "install-" + uuid + "-sub/file.ipa");
+        write(nested, "nested");
+        File backslash = new File(badStore.shares, "install-" + uuid + "-..\\outside.txt");
+        write(backslash, "bs");
         for (String bad : new String[]{
                 null,
                 "install-" + uuid + "-/../../outside.txt",
@@ -37,9 +43,9 @@ public final class InstallJobsTest {
                 "install-" + uuid + "-sub/file.ipa",
                 "install-" + uuid + "-bad\0name.ipa",
         }) {
-            check(store.claimShare(bad) == null);
+            check(badStore.claimShare(bad) == null);
         }
-        check(outside.isFile());
+        check(outside.isFile() && nested.isFile() && backslash.isFile());
 
         // Symlinked pending-shares must be rejected rather than redirecting moves/deletes outside home.
         File linkHome = new File(home, "symlink-home");

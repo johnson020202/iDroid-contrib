@@ -50,6 +50,97 @@ func TestSyncWifiServiceMissingFile(t *testing.T) {
 	}
 }
 
+func TestSyncWifiServiceRejectsSymlinks(t *testing.T) {
+	const setID = "F9010AE2-1709-456F-BAF5-E721C802085C"
+	valid := map[string]any{
+		"CurrentSet":      "/Sets/" + setID,
+		"NetworkServices": map[string]any{},
+		"Sets": map[string]any{setID: map[string]any{
+			"Network": map[string]any{"Global": map[string]any{"IPv4": map[string]any{}}},
+		}},
+	}
+
+	t.Run("symlinked parent directory", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		target := filepath.Join(outside, filepath.Base(scPrefsRelPath))
+		if err := writePlist(target, valid); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentLink := filepath.Join(root, filepath.Dir(scPrefsRelPath))
+		if err := os.MkdirAll(filepath.Dir(parentLink), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, parentLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncWifiService(root, true); err == nil {
+			t.Fatal("expected error with symlinked SystemConfiguration dir")
+		}
+		if after, err := os.ReadFile(target); err != nil || string(after) != string(before) {
+			t.Fatalf("outside preferences modified through symlinked dir: %v", err)
+		}
+	})
+
+	t.Run("leaf symlink to valid preferences", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		target := filepath.Join(outside, "preferences.plist")
+		if err := writePlist(target, valid); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(root, scPrefsRelPath)
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncWifiService(root, true); err == nil {
+			t.Fatal("expected error with symlinked preferences.plist")
+		}
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("leaf symlink was replaced: %v, %v", fi, err)
+		}
+		if after, err := os.ReadFile(target); err != nil || string(after) != string(before) {
+			t.Fatalf("outside preferences modified: %v", err)
+		}
+	})
+
+	t.Run("leaf symlink to zero-filled file is not quarantined", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		target := filepath.Join(outside, "zero.plist")
+		if err := os.WriteFile(target, make([]byte, 512), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(root, scPrefsRelPath)
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncWifiService(root, true); err == nil {
+			t.Fatal("expected error with symlinked zero-filled preferences.plist")
+		}
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("leaf symlink was removed or replaced: %v, %v", fi, err)
+		}
+		if _, err := os.Lstat(link + ".corrupt"); !os.IsNotExist(err) {
+			t.Fatalf("unexpected .corrupt file created: %v", err)
+		}
+	})
+}
+
 func TestJobKeepsDNSWithInvalidWifiPreferences(t *testing.T) {
 	root := t.TempDir()
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")

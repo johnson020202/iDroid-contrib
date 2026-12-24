@@ -5,10 +5,12 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 
 	"github.com/blacktop/go-plist"
 )
@@ -35,13 +37,56 @@ func wifiCmd(args []string) error {
 // When another service was primary before this sync, its Proxies are copied to
 // dev.idroid.en0 so IPMonitor publishes the system proxy for the service idroid-dns
 // exposes. On a first boot before iOS creates preferences.plist, this is a no-op.
-func syncWifiService(root string, enable bool) error {
-	path := filepath.Join(root, scPrefsRelPath)
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+// openWifiPrefs opens SystemConfiguration/preferences.plist without crossing any
+// symlinked parent directory or following a leaf symlink. It returns (nil, nil, nil)
+// when any parent component or the file itself does not exist.
+func openWifiPrefs(root string) (string, *os.File, os.FileInfo, error) {
+	relDir := filepath.ToSlash(filepath.Dir(scPrefsRelPath))
+	cur := root
+	for _, part := range strings.Split(relDir, "/") {
+		if part == "" {
+			continue
 		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return "", nil, nil, nil
+		}
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if !info.IsDir() {
+			return "", nil, nil, fmt.Errorf("%s: not a real directory", relDir)
+		}
+	}
+	path := filepath.Join(cur, filepath.Base(scPrefsRelPath))
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if os.IsNotExist(err) {
+		return "", nil, nil, nil
+	}
+	if err != nil {
+		return "", nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return "", nil, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		f.Close()
+		return "", nil, nil, fmt.Errorf("%s: not a regular file", scPrefsRelPath)
+	}
+	return path, f, st, nil
+}
+
+func syncWifiService(root string, enable bool) error {
+	path, f, st, err := openWifiPrefs(root)
+	if err != nil || f == nil {
+		return err
+	}
+	raw, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
 		return err
 	}
 	doc := map[string]any{}
@@ -52,6 +97,9 @@ func syncWifiService(root string, enable bool) error {
 			// it holds nothing to keep: set it
 			// aside so the system writes its defaults again, instead of
 			// failing this refresh on every boot.
+			if lst, lerr := os.Lstat(path); lerr != nil || !os.SameFile(st, lst) {
+				return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
+			}
 			if renameErr := os.Rename(path, path+".corrupt"); renameErr != nil {
 				return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
 			}
@@ -207,10 +255,6 @@ func syncWifiService(root string, enable bool) error {
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", scPrefsRelPath, err)
-	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
 	}
 	return writeFileAtomicMode(path, out, st.Mode().Perm())
 }

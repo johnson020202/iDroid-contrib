@@ -66,6 +66,9 @@ func quarantineBrokenPosters(root string) error {
 		idPath := filepath.Join(dir, posterDescIDFile)
 		idInfo, err := os.Lstat(idPath)
 		if err == nil {
+			if idInfo.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
 			if !idInfo.Mode().IsRegular() {
 				failed = append(failed, fmt.Errorf("%s: non-regular descriptor identifier", rel))
 				continue

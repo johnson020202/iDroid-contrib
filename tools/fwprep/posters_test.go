@@ -166,7 +166,7 @@ func TestQuarantineRejectsSymlinks(t *testing.T) {
 		}
 	}
 
-	// Symlinked descriptor identifier must fail closed and leave the poster in place.
+	// Symlinked descriptor identifier must skip without failing fwprep job and leave the poster in place.
 	symDesc := filepath.Join(cfgDir, "SYMLINK-DESC")
 	if err := os.MkdirAll(filepath.Join(symDesc, "versions/0"), 0o755); err != nil {
 		t.Fatal(err)
@@ -181,39 +181,45 @@ func TestQuarantineRejectsSymlinks(t *testing.T) {
 	if err := os.Symlink(outsideEmpty, filepath.Join(symDesc, posterDescIDFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err := quarantineBrokenPosters(root); err == nil {
-		t.Error("expected error for symlinked descriptor identifier")
+	if err := quarantineBrokenPosters(root); err != nil {
+		t.Errorf("unexpected error for symlinked descriptor identifier: %v", err)
 	}
 	if _, err := os.Lstat(symDesc); err != nil {
 		t.Errorf("poster with symlinked descriptor identifier was moved: %v", err)
 	}
 
 	// Symlinked brokenPostersDir must refuse moving a broken configuration out of root.
-	outsideDst := filepath.Join(outside, "quarantine")
-	if err := os.Mkdir(outsideDst, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	brokenDstLink := filepath.Join(root, brokenPostersDir)
-	if err := os.MkdirAll(filepath.Dir(brokenDstLink), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outsideDst, brokenDstLink); err != nil {
-		t.Fatal(err)
-	}
-	realBroken := filepath.Join(cfgDir, "REAL-BROKEN")
-	if err := os.MkdirAll(filepath.Join(realBroken, "versions/0"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realBroken, posterRoleFile), []byte(ambientPosterRole), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := quarantineBrokenPosters(root); err == nil {
-		t.Error("expected error when brokenPostersDir is a symlink")
-	}
-	if _, err := os.Lstat(realBroken); err != nil {
-		t.Errorf("broken poster was moved through symlinked brokenPostersDir: %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(outsideDst, "REAL-BROKEN")); !os.IsNotExist(err) {
-		t.Errorf("broken poster escaped into outsideDst: %v", err)
-	}
+	t.Run("symlinked brokenPostersDir", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		cfgDir := filepath.Join(root, "private/var/mobile/Library/Application Support",
+			"PRBPosterExtensionDataStore/61/Extensions", clockPosterID, "configurations")
+		outsideDst := filepath.Join(outside, "quarantine")
+		if err := os.Mkdir(outsideDst, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		brokenDstLink := filepath.Join(root, brokenPostersDir)
+		if err := os.MkdirAll(filepath.Dir(brokenDstLink), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDst, brokenDstLink); err != nil {
+			t.Fatal(err)
+		}
+		realBroken := filepath.Join(cfgDir, "REAL-BROKEN")
+		if err := os.MkdirAll(filepath.Join(realBroken, "versions/0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realBroken, posterRoleFile), []byte(ambientPosterRole), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := quarantineBrokenPosters(root); err == nil {
+			t.Error("expected error when brokenPostersDir is a symlink")
+		}
+		if _, err := os.Lstat(realBroken); err != nil {
+			t.Errorf("broken poster was moved through symlinked brokenPostersDir: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(outsideDst, "REAL-BROKEN")); !os.IsNotExist(err) {
+			t.Errorf("broken poster escaped into outsideDst: %v", err)
+		}
+	})
 }

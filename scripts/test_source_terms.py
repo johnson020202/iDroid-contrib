@@ -31,6 +31,12 @@ class Terms(unittest.TestCase):
                     "Copyright 2024 Example\n\nPermission is granted.\nKeep this notice.",
                     "permission is granted. keep this notice."))
 
+    def test_block_ends_before_code_on_same_line(self):
+        text = ("/* Copyright 2024 Example\n"
+                " * Permission is granted. **/ int value; /* unrelated */\n")
+        self.assertEqual(source_terms.terms(text), (
+            "Copyright 2024 Example\nPermission is granted.", "permission is granted."))
+
     def test_identical_blocks_before_different_macros_are_grouped(self):
         block = "/* Copyright 2024 Example\n * Permission is granted.\n */\n"
         with tempfile.TemporaryDirectory() as root:

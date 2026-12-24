@@ -35,8 +35,11 @@ def terms(text):
     for line in text[start:].splitlines():
         if not in_block and not COMMENT.match(line):
             break
+        end = line.find('*/') if in_block else -1
+        if end != -1:
+            line = line[:end + 2]
         lines.append(MARKER.sub('', re.sub(r'\s*\*+/\s*$', '', line)).rstrip())
-        if in_block and '*/' in line:
+        if end != -1:
             break
     # The terms without the notices, a notice's lines up to the next blank one or the first
     # line that carries license terms: what tells two sources' terms apart.

@@ -3166,6 +3166,18 @@ static bool takes_fd(int n) {
   }
 }
 
+// Copy and validate a guest iovec array into host storage before passing it to host I/O.
+// Returns 0 on success, or a Darwin errno (EINVAL_ / EFAULT_).
+static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count) {
+  if (count <= 0 || count > max_count) return d::EINVAL_;
+  if (!copy_in(out, addr, static_cast<size_t>(count) * sizeof(iovec))) return d::EFAULT_;
+  for (int i = 0; i < count; ++i) {
+    uint64_t base = reinterpret_cast<uint64_t>(out[i].iov_base);
+    if (out[i].iov_len && !vm::range_in_guest(base, out[i].iov_len)) return d::EFAULT_;
+  }
+  return 0;
+}
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
       (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
@@ -3173,6 +3185,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
+      if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       const int fd = static_cast<int>(a[0]);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       ssize_t r = read(fd, gp<void>(a[1]), a[2]);
@@ -3196,10 +3209,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (len && !copy_in(staged.data(), args[0], len)) return Sys::fail(d::EFAULT_);
         return net_ctl_write(fd, staged.data(), len);
       }
-      if (!guarded && log_on(Log::kTrap) && len < 1024) {
+      if (len && !vm::range_in_guest(args[0], len)) return Sys::fail(d::EFAULT_);
+      if (!guarded && log_on(Log::kTrap) && len < 1024 && len > 0) {
         char t[200];
         size_t m = len < sizeof t - 1 ? len : sizeof t - 1;
-        if (m == 0 || copy_in(t, args[0], m)) {
+        if (copy_in(t, args[0], m)) {
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
           logf("  write fd %d: %s", fd, t);
@@ -3211,59 +3225,63 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       long r = pipe_write(fd, [&] { return write(fd, buf, len); },
                           [len](size_t written) { return written < len; });
-      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
+      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2) && len > 0) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         char t[900];
         size_t m = len > sizeof t ? sizeof t : len;
-        if (m == 0 || copy_in(t, args[0], m))
+        if (copy_in(t, args[0], m))
           logf("[pid %d fd %d] %.*s", proc::self_pid(), fd, static_cast<int>(m), t);
       }
       return transfer(fd, true, host(r));
     }
     case B_pread: case B_pread_nocancel: {
+      if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
       return transfer(a[0], false, host(r));
     }
     case B_pwrite: case B_pwrite_nocancel:
+      if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
     case B_preadv: case B_preadv_nocancel: {
-      const int fd = static_cast<int>(a[0]);
-      auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
-      const off_t off = static_cast<off_t>(a[3]);
-      ssize_t r = preadv(fd, iov, cnt, off);
-      if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
-        std::vector<iovec> staged(static_cast<size_t>(cnt));
-        if (copy_in(staged.data(), a[1], staged.size() * sizeof(iovec))) {
-          bool hit = false;
-          for (const auto& s : staged)
-            hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(s.iov_base), s.iov_len);
-          if (hit) r = preadv(fd, staged.data(), cnt, off);
-        }
+      if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
+      iovec iovs[1024];
+      if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
+      ssize_t r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+      if (r < 0 && errno == EFAULT) {
+        bool hit = false;
+        for (int i = 0; i < cnt; ++i)
+          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
+        if (hit) r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
       }
       return transfer(a[0], false, host(r));
     }
-    case B_pwritev: case B_pwritev_nocancel:
-      return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3]))));
+    case B_pwritev: case B_pwritev_nocancel: {
+      int cnt = static_cast<int>(a[2]);
+      if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
+      iovec iovs[1024];
+      if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
+      return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]))));
+    }
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_pwrite_np:
+      if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_readv: case B_readv_nocancel: {
       const int fd = static_cast<int>(a[0]);
-      threads::BlockingGuard bg(threads::fd_may_block(fd));
-      auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
-      ssize_t r = readv(fd, iov, cnt);
-      if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
-        std::vector<iovec> staged(static_cast<size_t>(cnt));
-        if (copy_in(staged.data(), a[1], staged.size() * sizeof(iovec))) {
-          bool hit = false;
-          for (const auto& s : staged)
-            hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(s.iov_base), s.iov_len);
-          if (hit) r = readv(fd, staged.data(), cnt);
-        }
+      if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
+      iovec iovs[1024];
+      if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
+      threads::BlockingGuard bg(threads::fd_may_block(fd));
+      ssize_t r = readv(fd, iovs, cnt);
+      if (r < 0 && errno == EFAULT) {
+        bool hit = false;
+        for (int i = 0; i < cnt; ++i)
+          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
+        if (hit) r = readv(fd, iovs, cnt);
       }
       return transfer(a[0], false, host(r));
     }
@@ -3273,53 +3291,47 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (g_carplay && stale_carplay_socket(fd)) return Sys::fail(d::err(ENETUNREACH));
       bool guarded = n == B_guarded_writev_np;
       const uint64_t* args = a + (guarded ? 2 : 1);
-      auto* v = gp<iovec>(args[0]);
       int count = static_cast<int>(args[1]);
       bool dgram = local_dgram(fd);
       if (dgram && net_ctl_fd(fd)) {
-        if (count < 0 || count > 64) return Sys::fail(d::EINVAL_);
-        std::vector<iovec> staged(static_cast<size_t>(count));
-        if (count > 0 && !copy_in(staged.data(), args[0], staged.size() * sizeof(iovec)))
-          return Sys::fail(d::EFAULT_);
+        iovec ctl_iov[64];
+        if (int e = copy_guest_iovecs(args[0], count, ctl_iov, 64)) return Sys::fail(e);
         std::vector<uint8_t> flat;
-        for (const auto& iv : staged) {
-          if (iv.iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
-          const size_t old_sz = flat.size();
-          flat.resize(old_sz + iv.iov_len);
-          if (iv.iov_len && !copy_in(flat.data() + old_sz, reinterpret_cast<uint64_t>(iv.iov_base), iv.iov_len))
+        for (int k = 0; k < count; ++k) {
+          if (ctl_iov[k].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
+          size_t off = flat.size();
+          flat.resize(off + ctl_iov[k].iov_len);
+          if (ctl_iov[k].iov_len &&
+              !copy_in(flat.data() + off, reinterpret_cast<uint64_t>(ctl_iov[k].iov_base),
+                       ctl_iov[k].iov_len))
             return Sys::fail(d::EFAULT_);
         }
         return net_ctl_write(fd, flat.data(), flat.size());
       }
       // sendmsg would send an empty datagram for zero vectors and return
       // EMSGSIZE for too many. Keep writev's count check before either.
-      if (count <= 0 || count > 1024)
-        return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
+      if (count <= 0 || count > 1024) return Sys::fail(d::EINVAL_);
+      iovec iovs[1024];
+      if (int e = copy_guest_iovecs(args[0], count, iovs, 1024)) return Sys::fail(e);
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
-          iovec part{};
-          if (!copy_in(&part, args[0] + static_cast<size_t>(k) * sizeof part, sizeof part)) break;
           char t[600];
-          size_t m = part.iov_len < sizeof t - 1 ? part.iov_len : sizeof t - 1;
-          if (m > 0 && !copy_in(t, reinterpret_cast<uint64_t>(part.iov_base), m)) break;
+          size_t m = iovs[k].iov_len < sizeof t - 1 ? iovs[k].iov_len : sizeof t - 1;
+          if (m && !copy_in(t, reinterpret_cast<uint64_t>(iovs[k].iov_base), m)) continue;
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
           logf("  writev fd %d: %s", fd, t);
         }
       }
-      if (dgram) return net_dgram_write(fd, v, count);
+      if (dgram) return net_dgram_write(fd, iovs, count);
       auto short_write = [&](size_t written) {
-        // Only consulted on a pending SIGPIPE. The guest may have unmapped the
-        // vector by now. Do not fault or consume a signal on an unreadable one.
         for (int i = 0; i < count; ++i) {
-          iovec part;
-          if (!copy_in(&part, args[0] + i * sizeof part, sizeof part)) return false;
-          if (part.iov_len > written) return true;
-          written -= part.iov_len;
+          if (iovs[i].iov_len > written) return true;
+          written -= iovs[i].iov_len;
         }
         return false;
       };
-      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, v, count); }, short_write)));
+      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, iovs, count); }, short_write)));
     }
     case B_sendfile: {
       off_t sent = 0;

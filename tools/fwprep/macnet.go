@@ -3,19 +3,26 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 
 	"github.com/blacktop/go-plist"
 )
 
 const (
-	macSCPrefsRelPath = "Library/Preferences/SystemConfiguration/preferences.plist"
+	macSCPrefsRelPath  = "Library/Preferences/SystemConfiguration/preferences.plist"
+	macSCPrefsMaxBytes = 16 << 20
 	// Marks an en0 IPv4 configuration this file wrote, so a later boot may move it to the
 	// next network's address while a configuration the user made stays theirs.
 	macAutoIPv4Key = "dev.idroid.auto"
@@ -124,13 +131,76 @@ func syncMacEthernet(root string) error {
 	return syncMacEthernetWithSource(root, defaultMacIPv4Source)
 }
 
-func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
-	path := filepath.Join(root, macSCPrefsRelPath)
-	raw, err := os.ReadFile(path)
+func readMacSCPrefs(guest *os.Root) ([]byte, os.FileMode, bool, error) {
+	f, err := guest.OpenFile(macSCPrefsRelPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, fmt.Errorf("read %s: %w", macSCPrefsRelPath, err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, 0, false, fmt.Errorf("read %s: not a regular file", macSCPrefsRelPath)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, macSCPrefsMaxBytes+1))
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if len(raw) > macSCPrefsMaxBytes {
+		return nil, 0, false, fmt.Errorf("read %s: exceeds %d bytes", macSCPrefsRelPath, macSCPrefsMaxBytes)
+	}
+	return raw, st.Mode().Perm(), true, nil
+}
+
+func writeFileAtomicInRoot(guest *os.Root, relPath string, data []byte, mode os.FileMode) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpRel := path.Join(path.Dir(relPath), path.Base(relPath)+".tmp-"+hex.EncodeToString(rnd[:]))
+	tmp, err := guest.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	defer guest.Remove(tmpRel)
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	_, writeErr := tmp.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return guest.Rename(tmpRel, relPath)
+}
+
+func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
+		return err
+	}
+	defer guest.Close()
+	raw, perm, ok, err := readMacSCPrefs(guest)
+	if err != nil || !ok {
 		return err
 	}
 	v, err := readMacIPv4(filepath.Dir(root), ipv4Source)
@@ -180,11 +250,7 @@ func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", macSCPrefsRelPath, err)
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomicMode(path, out, st.Mode().Perm())
+	return writeFileAtomicInRoot(guest, macSCPrefsRelPath, out, perm)
 }
 
 // syncMacDNS updates svc's DNS ServerAddresses only when the list is unconfigured or still

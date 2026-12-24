@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -432,4 +433,80 @@ func TestReadMacIPv4SkipsMetadataOnlyBeforeDefault(t *testing.T) {
 	if got == nil || !got.addr.Equal(net.IPv4(192, 168, 1, 105)) {
 		t.Fatalf("metadata-only candidate displaced the published default: %#v", got)
 	}
+}
+
+func TestSyncMacEthernetRefusesSymlinksAndNonRegular(t *testing.T) {
+	t.Run("missing-root", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "absent")
+		if err := syncMacEthernet(missing); err != nil {
+			t.Fatalf("missing root returned error: %v", err)
+		}
+	})
+
+	t.Run("leaf-symlink", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		outside := filepath.Join(outsideDir, "outside.plist")
+		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+		orig, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, path); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncMacEthernet(root); err == nil {
+			t.Fatal("expected error for symlinked preferences.plist")
+		}
+		if after, err := os.ReadFile(outside); err != nil || string(after) != string(orig) {
+			t.Fatalf("outside plist modified: err=%v", err)
+		}
+		if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("preferences.plist symlink was replaced: fi=%v err=%v", fi, err)
+		}
+	})
+
+	t.Run("parent-symlink", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+		orig, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outsidePlist := filepath.Join(outsideDir, "preferences.plist")
+		if err := os.WriteFile(outsidePlist, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		parent := filepath.Dir(path)
+		if err := os.RemoveAll(parent); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, parent); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncMacEthernet(root); err == nil {
+			t.Fatal("expected error for symlinked SystemConfiguration directory")
+		}
+		if after, err := os.ReadFile(outsidePlist); err != nil || string(after) != string(orig) {
+			t.Fatalf("outside directory plist modified: err=%v", err)
+		}
+	})
+
+	t.Run("fifo", func(t *testing.T) {
+		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncMacEthernet(root); err == nil {
+			t.Fatal("expected error for FIFO preferences.plist")
+		}
+	})
 }

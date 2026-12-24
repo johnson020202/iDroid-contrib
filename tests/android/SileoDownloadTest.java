@@ -93,14 +93,25 @@ final class SileoDownloadTest {
             check(Files.isRegularFile(dir2.resolve("pkg.deb"), LinkOption.NOFOLLOW_LINKS),
                     "symlinked cached file replaced by regular file");
 
-            // 3. Overflowing total download size must fail cleanly instead of wrapping negative.
+            // 3. Overflowing total download size must fail cleanly before fetching.
             List<SileoDownload.Item> overflow = Arrays.asList(
                     new SileoDownload.Item("a.deb", Long.MAX_VALUE, digest, "https://example.com/a"),
                     new SileoDownload.Item("b.deb", 1, digest, "https://example.com/b"));
-            expectIOError(() -> SileoDownload.fetch(overflow, tmp.resolve("dl3").toFile(),
-                    url -> new ByteArrayInputStream(payload),
-                    (done, total) -> { },
-                    new AtomicBoolean(false)), "total size overflow rejected");
+            AtomicBoolean overflowFetched = new AtomicBoolean(false);
+            try {
+                SileoDownload.fetch(overflow, tmp.resolve("dl3").toFile(),
+                        url -> {
+                            overflowFetched.set(true);
+                            return new ByteArrayInputStream(payload);
+                        },
+                        (done, total) -> { },
+                        new AtomicBoolean(false));
+                throw new AssertionError("FAIL (expected IOException): total size overflow rejected");
+            } catch (IOException expected) {
+                check(expected.getMessage() != null && expected.getMessage().contains("overflow"),
+                        "total size overflow error message");
+            }
+            check(!overflowFetched.get(), "overflow rejected before calling fetcher");
 
             // 4. items() must reject non-zero fwprep exit status even after valid output lines.
             File fakeFwprep = tmp.resolve("fake-fwprep.sh").toFile();

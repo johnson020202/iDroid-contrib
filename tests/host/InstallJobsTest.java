@@ -26,6 +26,36 @@ public final class InstallJobsTest {
         write(new File(new File(store.shares, key), name), "confirmed");
         store.discardPreviews();
         check(!preview.exists() && !legacyPreview.exists());
+
+        // Malformed share keys with path separators or NUL must never escape shares/pending-shares.
+        File outside = new File(home, "outside.txt");
+        write(outside, "keep");
+        for (String bad : new String[]{
+                null,
+                "install-" + uuid + "-/../../outside.txt",
+                "install-" + uuid + "-..\\outside.txt",
+                "install-" + uuid + "-sub/file.ipa",
+                "install-" + uuid + "-bad\0name.ipa",
+        }) {
+            check(store.claimShare(bad) == null);
+        }
+        check(outside.isFile());
+
+        // Symlinked pending-shares must be rejected rather than redirecting moves/deletes outside home.
+        File linkHome = new File(home, "symlink-home");
+        File outsidePending = new File(home, "outside-pending");
+        check(outsidePending.mkdirs());
+        InstallJobs linkStore = new InstallJobs(linkHome);
+        check(linkStore.shares.mkdirs());
+        Files.createSymbolicLink(linkStore.pendingShares.toPath(), outsidePending.toPath());
+        boolean threwSymlink = false;
+        try {
+            linkStore.claimShare(key);
+        } catch (IOException expected) {
+            threwSymlink = expected.getMessage() != null && expected.getMessage().contains("real directory");
+        }
+        check(threwSymlink);
+
         check(store.claimShare(key).isFile());
         store = new InstallJobs(home); // killed before the first job write
         File file = store.claimShare(key);

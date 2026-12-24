@@ -28,6 +28,7 @@ import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -220,6 +221,7 @@ final class CameraLink implements Closeable {
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
+    private boolean realtimeTimestamps;
 
     private final CameraCaptureSession.CaptureCallback previewCallback = new CameraCaptureSession.CaptureCallback() {
         @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest req, TotalCaptureResult result) {
@@ -572,6 +574,9 @@ final class CameraLink implements Closeable {
                 // physical output must return to the original LED owner.
                 TorchLink.cameraOpening(source.id, !client.front && (hasFlash || client.baselineHasFlash), torch);
                 torchHandoffClient = null;
+                Integer tsSource = info.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+                boolean realtime = tsSource != null
+                        && tsSource == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
                 manager.openCamera(source.id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice device) {
                         if (opened != generation || current != client || closed || paused) {
@@ -605,6 +610,7 @@ final class CameraLink implements Closeable {
                         if (guestZoom != null && zoomRatio != null) client.userGuestZoom = guestZoom;
                         targetFpsRange = null;
                         copyRotation = softwareRotation;
+                        realtimeTimestamps = realtime;
                         startPreview(client, source);
                     }
                     @Override public void onDisconnected(CameraDevice device) {
@@ -1751,6 +1757,7 @@ final class CameraLink implements Closeable {
     private ImageReader makeJpegStillReader(Client client, OutputStream out, Size size) {
         final float nativeZoom = client.selected == null ? 1 : client.selected.factor;
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
+        final boolean realtime = realtimeTimestamps;
         boolean swap = rotation == 90 || rotation == 270;
         int wireW = swap ? height : width;
         int wireH = swap ? width : height;
@@ -1770,7 +1777,9 @@ final class CameraLink implements Closeable {
                 long ts;
                 try (Image image = next) {
                     retries = errors = 0;
-                    ts = image.getTimestamp();
+                    ts = CameraTime.toMonotonicNanos(
+                            image.getTimestamp(), realtime,
+                            SystemClock.elapsedRealtimeNanos(), System.nanoTime());
                     ByteBuffer buf = image.getPlanes()[0].getBuffer();
                     jpeg = new byte[buf.remaining()];
                     buf.get(jpeg);
@@ -1847,6 +1856,7 @@ final class CameraLink implements Closeable {
     private ImageReader makeReader(Client client, OutputStream out, Size size, int tag) {
         final float nativeZoom = client.selected == null ? 1 : client.selected.factor;
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
+        final boolean realtime = realtimeTimestamps;
         int payload = 1 + Long.BYTES;
         byte[] frame = new byte[payload + width * height * 3 / 2];
         CameraYuv yuv = new CameraYuv(width, height, rotation);
@@ -1925,7 +1935,9 @@ final class CameraLink implements Closeable {
             private void send(ImageReader source, Image next) {
                 try (Image image = next) {
                     retries = errors = 0;
-                    header.putLong(1, image.getTimestamp());
+                    header.putLong(1, CameraTime.toMonotonicNanos(
+                            image.getTimestamp(), realtime,
+                            SystemClock.elapsedRealtimeNanos(), System.nanoTime()));
                     Image.Plane[] planes = image.getPlanes();
                     Image.Plane y = planes[0], u = planes[1], v = planes[2];
                     yuv.copy(frame, payload,

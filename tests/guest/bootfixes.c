@@ -1052,6 +1052,50 @@ int main(int argc, char** argv) {
     bad += !ok;
   }
 
+  // xattr calls must copy_in path and attribute name pointers and return EFAULT on invalid ones.
+  {
+    char p[] = "/tmp/idroid-xattr-fault-XXXXXX";
+    int fd = mkstemp(p);
+    int ok = fd >= 0;
+    size_t page = (size_t)getpagesize();
+    void* bad_pg = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    ok &= bad_pg != MAP_FAILED;
+    if (ok) {
+      char out[32] = {0};
+      ok &= setxattr(p, "idroid.test", "ok", 2, 0, 0) == 0;
+      ok &= getxattr(p, "idroid.test", out, sizeof out, 0, 0) == 2 && memcmp(out, "ok", 2) == 0;
+      ok &= removexattr(p, "idroid.test", 0) == 0;
+      void* bad_ptrs[] = {bad_pg, (void*)0x7fffff000000ULL};
+      for (size_t i = 0; i < 2; ++i) {
+        errno = 0;
+        ok &= getxattr(bad_ptrs[i], "idroid.test", out, sizeof out, 0, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= getxattr(p, bad_ptrs[i], out, sizeof out, 0, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= fgetxattr(fd, bad_ptrs[i], out, sizeof out, 0, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= setxattr(bad_ptrs[i], "idroid.test", "v", 1, 0, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= setxattr(p, bad_ptrs[i], "v", 1, 0, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= fsetxattr(fd, bad_ptrs[i], "v", 1, 0, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= removexattr(bad_ptrs[i], "idroid.test", 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= removexattr(p, bad_ptrs[i], 0) == -1 && errno == EFAULT;
+        errno = 0;
+        ok &= fremovexattr(fd, bad_ptrs[i], 0) == -1 && errno == EFAULT;
+      }
+      munmap(bad_pg, page);
+    }
+    if (fd >= 0) {
+      close(fd);
+      unlink(p);
+    }
+    printf("xattr-copy-in-efault: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
   printf(bad ? "FAILED\n" : "done\n");
   return bad ? 1 : 0;
 }

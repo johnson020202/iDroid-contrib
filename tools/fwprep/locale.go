@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/blacktop/go-plist"
 )
@@ -85,22 +88,130 @@ func (s localeSettings) valid() error {
 	return nil
 }
 
+// localeParentDir walks relDir under root via os.Lstat so symlinks and non-directories
+// cannot redirect reads or writes outside root.
+func localeParentDir(root, relDir string, create bool) (string, bool, error) {
+	cur := root
+	for _, part := range strings.Split(relDir, "/") {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			if !create {
+				return "", false, nil
+			}
+			if err := os.Mkdir(cur, 0o755); err != nil {
+				return "", false, err
+			}
+			continue
+		}
+		if err != nil {
+			return "", false, err
+		}
+		if !info.IsDir() {
+			return "", false, fmt.Errorf("%s: not a real directory", relDir)
+		}
+	}
+	return cur, true, nil
+}
+
+func readRegularNoFollow(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", path)
+	}
+	return io.ReadAll(f)
+}
+
+func writePlistAtomicNew(path string, doc map[string]any) error {
+	data, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	var f *os.File
+	var tmp string
+	for range 16 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		tmp = filepath.Join(dir, base+".tmp-"+hex.EncodeToString(rnd[:]))
+		f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+	}
+	if f == nil {
+		return fmt.Errorf("%s: cannot allocate temporary file", path)
+	}
+	defer os.Remove(tmp)
+	_, writeErr := f.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = f.Sync()
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp, path)
+}
+
 // applyLocale records each completed preference group before attempting the next.
 // A later failure must allow both retrying and switching back to the old settings.
 func applyLocale(root string, want localeSettings) error {
 	if err := want.valid(); err != nil {
 		return err
 	}
-	var last localeSettings
-	stamp := filepath.Join(root, localeStamp)
-	if raw, err := os.ReadFile(stamp); err == nil {
-		json.Unmarshal(raw, &last) // a bad stamp: everything is written again
+	stampDir, _, err := localeParentDir(root, filepath.ToSlash(filepath.Dir(localeStamp)), true)
+	if err != nil {
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+	var last localeSettings
+	stamp := filepath.Join(stampDir, filepath.Base(localeStamp))
+	if raw, err := readRegularNoFollow(stamp); err == nil {
+		json.Unmarshal(raw, &last) // a bad stamp: everything is written again
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	next := last // Omitted settings keep their stamps and any choices made in iOS.
-	v := filepath.Join(root, "private/var")
+	const prefsRel = "private/var/mobile/Library/Preferences"
+	prefs, prefsExist, err := localeParentDir(root, prefsRel, false)
+	if err != nil {
+		return err
+	}
+	ensurePrefs := func() (string, error) {
+		if prefsExist {
+			return prefs, nil
+		}
+		dir, _, err := localeParentDir(root, prefsRel, true)
+		if err != nil {
+			return "", err
+		}
+		prefs, prefsExist = dir, true
+		return dir, nil
+	}
 	global := map[string]any{}
 	if want.Locale != "" && want.Locale != last.Locale {
 		global["AppleLocale"] = want.Locale
@@ -119,17 +230,19 @@ func applyLocale(root string, want localeSettings) error {
 		global["AppleICUForce12HourTime"] = want.Hour24 == "no"
 		next.Hour24 = want.Hour24
 	}
-	prefs := filepath.Join(v, "mobile/Library/Preferences")
-	globalPath := filepath.Join(prefs, ".GlobalPreferences.plist")
 	keyboardsChanged := len(want.Keyboards) > 0 && strings.Join(want.Keyboards, ",") != strings.Join(last.Keyboards, ",")
 	if keyboardsChanged {
 		next.Keyboards = want.Keyboards
 		// Settings > General > Keyboard > Keyboards: the ones there stay, Android's are added.
 		var have []any
-		if raw, err := os.ReadFile(globalPath); err == nil {
-			doc := map[string]any{}
-			if _, err := plist.Unmarshal(raw, &doc); err == nil {
-				have, _ = doc["AppleKeyboards"].([]any)
+		if prefsExist {
+			if raw, err := readRegularNoFollow(filepath.Join(prefs, ".GlobalPreferences.plist")); err == nil {
+				doc := map[string]any{}
+				if _, err := plist.Unmarshal(raw, &doc); err == nil {
+					have, _ = doc["AppleKeyboards"].([]any)
+				}
+			} else if !os.IsNotExist(err) {
+				return err
 			}
 		}
 		seeded := len(have) == 0
@@ -156,7 +269,11 @@ func applyLocale(root string, want localeSettings) error {
 		}
 	}
 	if len(global) > 0 {
-		if err := mergePlist(globalPath, global); err != nil {
+		dir, err := ensurePrefs()
+		if err != nil {
+			return err
+		}
+		if err := mergePlist(filepath.Join(dir, ".GlobalPreferences.plist"), global); err != nil {
 			return err
 		}
 	}
@@ -168,7 +285,6 @@ func applyLocale(root string, want localeSettings) error {
 	if want.Dark != "" && want.Dark != last.Dark {
 		// UIKit's appearance setting (Settings > Display & Brightness): 1 light, 2 dark,
 		// Automatic from 100 (the one last chosen kept as MostRecentAutomaticMode).
-		stylePath := filepath.Join(prefs, "com.apple.uikitservices.userInterfaceStyleMode.plist")
 		var mode any
 		switch want.Dark {
 		case "no":
@@ -177,8 +293,12 @@ func applyLocale(root string, want localeSettings) error {
 			mode = 2
 		default: // auto: an Automatic already there stays, with whatever schedule it has
 			style := map[string]any{}
-			if raw, err := os.ReadFile(stylePath); err == nil {
-				plist.Unmarshal(raw, &style) // one that cannot be read: mergePlist says so
+			if prefsExist {
+				if raw, err := readRegularNoFollow(filepath.Join(prefs, "com.apple.uikitservices.userInterfaceStyleMode.plist")); err == nil {
+					plist.Unmarshal(raw, &style) // one that cannot be read: mergePlist says so
+				} else if !os.IsNotExist(err) {
+					return err
+				}
 			}
 			if m, ok := style["UserInterfaceStyleMode"].(uint64); !ok || m == 1 || m == 2 {
 				mode = uint64(100)
@@ -188,7 +308,12 @@ func applyLocale(root string, want localeSettings) error {
 			}
 		}
 		if mode != nil {
-			if err := mergePlist(stylePath, map[string]any{"UserInterfaceStyleMode": mode}); err != nil {
+			dir, err := ensurePrefs()
+			if err != nil {
+				return err
+			}
+			if err := mergePlist(filepath.Join(dir, "com.apple.uikitservices.userInterfaceStyleMode.plist"),
+				map[string]any{"UserInterfaceStyleMode": mode}); err != nil {
 				return err
 			}
 		}
@@ -199,7 +324,11 @@ func applyLocale(root string, want localeSettings) error {
 	}
 	if want.TextSize != "" && want.TextSize != last.TextSize {
 		// Settings > Display & Brightness > Text Size, and Accessibility's Larger Text.
-		if err := mergePlist(filepath.Join(prefs, "com.apple.UIKit.plist"),
+		dir, err := ensurePrefs()
+		if err != nil {
+			return err
+		}
+		if err := mergePlist(filepath.Join(dir, "com.apple.UIKit.plist"),
 			map[string]any{"UIPreferredContentSizeCategoryName": want.TextSize}); err != nil {
 			return err
 		}
@@ -223,7 +352,11 @@ func applyLocale(root string, want localeSettings) error {
 		ax["EnhancedBackgroundContrastEnabled"] = want.ReduceTransparency == "yes"
 	}
 	if len(ax) > 0 {
-		if err := mergePlist(filepath.Join(prefs, "com.apple.Accessibility.plist"), ax); err != nil {
+		dir, err := ensurePrefs()
+		if err != nil {
+			return err
+		}
+		if err := mergePlist(filepath.Join(dir, "com.apple.Accessibility.plist"), ax); err != nil {
 			return err
 		}
 	}
@@ -344,11 +477,14 @@ func mergePlist(path string, keys map[string]any) error {
 	doc := map[string]any{}
 	var info os.FileInfo
 	var xattrs map[string][]byte
-	if f, err := os.Open(path); err == nil {
+	if f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
 		defer f.Close()
 		info, err = f.Stat()
 		if err != nil {
 			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s: not a regular file", path)
 		}
 		xattrs = readGuestMetaXattrs(int(f.Fd()))
 		raw, err := io.ReadAll(f)
@@ -376,15 +512,12 @@ func mergePlist(path string, keys map[string]any) error {
 		}
 		return writeFileAtomicWithXattrs(path, data, info.Mode().Perm(), xattrs)
 	}
-	// For new preferences, let writePlist apply the host umask.
+	// For new preferences, create a unique non-symlink temp file with mode 0644 so the
+	// host umask applies as writePlist does.
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := writePlist(tmp, doc); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writePlistAtomicNew(path, doc)
 }
 
 func localeCmd(args []string) error {

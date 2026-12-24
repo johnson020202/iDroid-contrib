@@ -1922,8 +1922,21 @@ Sys do_getdirentries64(const uint64_t* a) {
   const bool have_guest_path = fd_guest_path(fd, dev_dir);
   if (sandbox::profile_vault_denied(nullptr, fd)) return Sys::fail(d::EPERM_);
   const bool is_dev = have_guest_path && !strcmp(dev_dir, "/dev");
+  const size_t cap = static_cast<size_t>(std::min<uint64_t>(a[2], 1u << 20));
+  std::vector<uint8_t> tmp(cap);
+  uint8_t* dst = tmp.empty() ? nullptr : tmp.data();
+  off_t orig_pos = -1;
+  auto copy_result = [&](int64_t count, int64_t next_base, bool rewind) {
+    if ((count > 0 && !copy_out(a[1], dst, static_cast<size_t>(count))) ||
+        (a[3] && !copy_out(a[3], &next_base, sizeof next_base))) {
+      if (rewind && orig_pos >= 0) lseek(fd, orig_pos, SEEK_SET);
+      return false;
+    }
+    return true;
+  };
   int64_t base = 0;
   int64_t n;
+  bool did_real_read = false;
   if (is_dev) {
     Hold hold(g_dev_synth_lock);
     struct stat fst;
@@ -1946,11 +1959,14 @@ Sys do_getdirentries64(const uint64_t* a) {
                       : kDevSynthBase + static_cast<off_t>(st->index);
       if (st->done) {
         n = 0;
+        if (!copy_result(n, base, false)) return Sys::fail(d::EFAULT_);
       } else {
+        size_t next_index = st->index;
         int e = 0;
-        n = dev_synth_entries(gp<uint8_t>(a[1]), static_cast<size_t>(a[2]),
-                              &st->index, &e);
+        n = dev_synth_entries(dst, cap, &next_index, &e);
         if (n < 0) return Sys::fail(e);
+        if (!copy_result(n, base, false)) return Sys::fail(d::EFAULT_);
+        st->index = next_index;
         if (n == 0) {
           st->done = true;
           st->issued_done = true;
@@ -1961,20 +1977,22 @@ Sys do_getdirentries64(const uint64_t* a) {
       }
     } else {
       int e = 0;
-      n = bsd_fd::getdirentries64(fd, gp<uint8_t>(a[1]), a[2],
-                                  a[3] ? &base : nullptr, &e);
+      int64_t real_base = 0;
+      n = bsd_fd::getdirentries64(fd, dst, cap, &real_base, &e);
       if (n < 0) return Sys::fail(e);
+      orig_pos = static_cast<off_t>(real_base);
+      base = real_base;
+      did_real_read = true;
       if (n == 0 && have_stat) {
         // Real EOF: serve the synthetic phase, but commit the state only
-        // after a successful read. A short buffer fails with EINVAL and
-        // must leave the reported offset (and basep) exactly as it was,
-        // like the real helper; a larger retry then re-enters here.
+        // after a successful read and copy_out. A short buffer fails with
+        // EINVAL and leaves the reported offset (and basep) as it was.
         size_t index = 0;
         int se = 0;
-        n = dev_synth_entries(gp<uint8_t>(a[1]), static_cast<size_t>(a[2]),
-                              &index, &se);
+        n = dev_synth_entries(dst, cap, &index, &se);
         if (n < 0) return Sys::fail(se);
         base = kDevSynthBase;
+        if (!copy_result(n, base, true)) return Sys::fail(d::EFAULT_);
         if (!st) {
           DevSynthState fresh;
           fresh.fd = fd;
@@ -1992,14 +2010,20 @@ Sys do_getdirentries64(const uint64_t* a) {
         if (index > st->issued_max) st->issued_max = index;
         if (n == 0) st->issued_done = true;
         dev_synth_sync_group(*st);
+      } else if (!copy_result(n, base, true)) {
+        return Sys::fail(d::EFAULT_);
       }
     }
   } else {
     int e = 0;
-    n = bsd_fd::getdirentries64(fd, gp<uint8_t>(a[1]), a[2], a[3] ? &base : nullptr, &e);
+    int64_t real_base = 0;
+    n = bsd_fd::getdirentries64(fd, dst, cap, &real_base, &e);
     if (n < 0) return Sys::fail(e);
+    orig_pos = static_cast<off_t>(real_base);
+    base = real_base;
+    did_real_read = true;
+    if (!copy_result(n, base, true)) return Sys::fail(d::EFAULT_);
   }
-  if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
   // What the read returned names files: their inodes are worth keeping, so that a call
   // that comes back with one (openbyid_np) can find the file again. The folder is the one the
   // descriptor names, and only a descriptor that names one of the guest's has such a name:
@@ -2007,7 +2031,7 @@ Sys do_getdirentries64(const uint64_t* a) {
   char dir[path::kMax];
   if (have_guest_path) strcpy(dir, dev_dir);
   if (n > 0 && have_guest_path) {
-    uint8_t* block = gp<uint8_t>(a[1]);
+    const uint8_t* block = dst;
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
     char g[path::kMax];
     const size_t dlen = (dir[0] == '/' && dir[1] == '\0') ? 0 : strlen(dir);
@@ -2034,7 +2058,10 @@ Sys do_getdirentries64(const uint64_t* a) {
               *slash = '/';
             }
           }
-          if (root) memcpy(block + record, &root_id, sizeof root_id);
+          if (root && !copy_out(a[1] + record, &root_id, sizeof root_id)) {
+            if (did_real_read && orig_pos >= 0) lseek(fd, orig_pos, SEEK_SET);
+            return Sys::fail(d::EFAULT_);
+          }
           continue;
         }
         if (base_len + e.namlen < sizeof g) {
@@ -2042,8 +2069,14 @@ Sys do_getdirentries64(const uint64_t* a) {
           g[base_len + e.namlen] = '\0';
           struct stat entry;
           if (volume_root(g) && !fstatat(static_cast<int>(a[0]), e.name, &entry, AT_SYMLINK_NOFOLLOW) &&
-              S_ISDIR(entry.st_mode)) memcpy(block + record, &root_id, sizeof root_id);
-          else note_inode_path(fsid, e.ino, g);
+              S_ISDIR(entry.st_mode)) {
+            if (!copy_out(a[1] + record, &root_id, sizeof root_id)) {
+              if (did_real_read && orig_pos >= 0) lseek(fd, orig_pos, SEEK_SET);
+              return Sys::fail(d::EFAULT_);
+            }
+          } else {
+            note_inode_path(fsid, e.ino, g);
+          }
         }
       }
     }

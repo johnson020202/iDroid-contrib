@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/fsgetpath.h>
 #include <sys/syscall.h>
@@ -131,6 +132,48 @@ static const char* packed_string(const unsigned char* r, unsigned len, unsigned 
   return (const char*)r + at;
 }
 
+static int getdirentries64_faults(const char* dir) {
+  size_t page = (size_t)getpagesize();
+  void* bad = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  void* ro = mmap(NULL, page, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (bad == MAP_FAILED || ro == MAP_FAILED) return 0;
+  int fd = open(dir, O_RDONLY | O_DIRECTORY);
+  if (fd < 0) {
+    munmap(bad, page);
+    munmap(ro, page);
+    return 0;
+  }
+  int ok = 1;
+  int64_t b0 = 0, base = 0;
+  char first[512], buf[4096], replay[4096];
+  void* bad_ptrs[] = {bad, ro, (void*)0x7fffff000000ULL};
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  // Advance past the first chunk so a rewind to 0 cannot pass accidentally.
+  ssize_t n0 = syscall(SYS_getdirentries64, fd, first, sizeof first, &b0);
+  off_t pos = lseek(fd, 0, SEEK_CUR);
+  ok &= n0 > 0 && pos > 0;
+  for (size_t i = 0; i < 3; ++i) {
+    errno = 0;
+    ok &= syscall(SYS_getdirentries64, fd, bad_ptrs[i], sizeof buf, &base) == -1 && errno == EFAULT;
+    ok &= lseek(fd, 0, SEEK_CUR) == pos;
+    errno = 0;
+    ok &= syscall(SYS_getdirentries64, fd, buf, sizeof buf, bad_ptrs[i]) == -1 && errno == EFAULT;
+    ok &= lseek(fd, 0, SEEK_CUR) == pos;
+  }
+  ssize_t n1 = syscall(SYS_getdirentries64, fd, buf, sizeof buf, &base);
+  ok &= n1 > 0 && base == pos;
+  ok &= lseek(fd, pos, SEEK_SET) == pos;
+  int64_t base2 = 0;
+  ssize_t n2 = syscall(SYS_getdirentries64, fd, replay, sizeof replay, &base2);
+  ok &= n2 == n1 && base2 == pos && memcmp(buf, replay, (size_t)n1) == 0;
+#pragma clang diagnostic pop
+  close(fd);
+  munmap(bad, page);
+  munmap(ro, page);
+  return ok;
+}
+
 int main(void) {
   int root = volume_root() && listed_id("/", ".", 2) && listed_id("/", "..", 2) && listed_id("/usr", "..", 2);
   struct stat cryptex;
@@ -193,9 +236,11 @@ int main(void) {
   printf("bookmark after miss: %s\n", kept ? "found" : "lost");
   int renamed = renamed_hint(dir);
   printf("open by id after rename: %s\n", renamed ? "found" : "lost");
+  int gdf = getdirentries64_faults(dir);
+  printf("getdirentries64 faults: %s\n", gdf ? "ok" : "failed");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+  printf(root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && gdf && rr == 0
              ? "done\n" : "FAILED\n");
   return 0;
 }

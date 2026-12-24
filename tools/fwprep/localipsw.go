@@ -4,8 +4,10 @@ package main
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 )
 
@@ -33,12 +35,18 @@ func openLocalIPSW(f *os.File, fw firmwareSet) (*localIPSW, error) {
 	return parseLocalIPSW(f, size, fw.members())
 }
 func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*localIPSW, error) {
+	if len(members) == 0 {
+		return nil, errors.New("no IPSW members specified")
+	}
 	z, err := zip.NewReader(source, size)
 	if err != nil {
 		return nil, err
 	}
 	a := &localIPSW{source, size, map[string]*zip.File{}, members[0].name}
 	for _, m := range members {
+		if m.size > math.MaxInt64-1 {
+			return nil, fmt.Errorf("member %s exceeds max size", m.name)
+		}
 		for _, f := range z.File {
 			if f.Name != m.name {
 				continue
@@ -79,12 +87,25 @@ func (a *localIPSW) extractFile(name, dst string) error {
 	if f == nil {
 		return fmt.Errorf("missing member: %s", name)
 	}
+	if f.UncompressedSize64 > math.MaxInt64-1 {
+		return fmt.Errorf("%s: member exceeds max size", name)
+	}
 	r, err := f.Open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if fi, err := os.Lstat(dst); err == nil {
+		if fi.IsDir() {
+			return fmt.Errorf("%s: destination is a directory", dst)
+		}
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -106,6 +127,12 @@ func (a *localIPSW) extractFile(name, dst string) error {
 }
 func (a *localIPSW) tree() ([]byte, error) {
 	f := a.members[a.tree_]
+	if f == nil {
+		return nil, fmt.Errorf("missing device tree member: %s", a.tree_)
+	}
+	if f.UncompressedSize64 > math.MaxInt64-1 {
+		return nil, fmt.Errorf("device tree exceeds max size")
+	}
 	r, err := f.Open()
 	if err != nil {
 		return nil, err

@@ -286,12 +286,22 @@ func TestSyncPackageServicesRejectsSymlinks(t *testing.T) {
 		if err := writePlist(filepath.Join(manifests, "a.plist"), manifest); err != nil {
 			t.Fatal(err)
 		}
-		target := filepath.Join(outside, "target")
-		if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+		// Generate the exact serialized cache via an initial sync, move it outside
+		// root, and symlink package-services.bin to it so the old read-and-compare
+		// equality shortcut would leave the symlink in place.
+		if _, err := syncPackageServices(root, true); err != nil {
 			t.Fatal(err)
 		}
 		out := filepath.Join(root, packageServicesPath)
-		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		want, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(outside, "target")
+		if err := os.WriteFile(target, want, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(out); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(target, out); err != nil {
@@ -300,7 +310,7 @@ func TestSyncPackageServicesRejectsSymlinks(t *testing.T) {
 		if _, err := syncPackageServices(root, true); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+		if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, want) {
 			t.Errorf("outside target modified: %q, %v", got, err)
 		}
 		if fi, err := os.Lstat(out); err != nil || !fi.Mode().IsRegular() {

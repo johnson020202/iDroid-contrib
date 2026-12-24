@@ -82,10 +82,10 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "met
 
 
 def lang_of(attrs):
-    m = re.search(r'\bclass="([^"]*)"', attrs)
+    m = re.search(r"(?:^|\s)class=(?:\"([^\"]*)\"|'([^']*)')", attrs)
     if not m:
         return None
-    classes = m.group(1).split()
+    classes = (m.group(1) if m.group(1) is not None else m.group(2)).split()
     return "en" if "en" in classes else "zh" if "zh" in classes else None
 
 
@@ -599,7 +599,8 @@ def check(out):
             if left in t:
                 bad.append(f"{where}: {left!r} left")
         body = re.sub(r"<(script|style)\b.*?</\1>", "", t, flags=re.S | re.I)
-        if re.search(r'class="(?:[^"]* )?' + OTHER[lang] + r'(?: [^"]*)?"', body):
+        if (re.search(r'(?:^|\s)class="(?:[^"]* )?' + OTHER[lang] + r'(?: [^"]*)?"', body)
+                or re.search(r"(?:^|\s)class='(?:[^']* )?" + OTHER[lang] + r"(?: [^']*)?'", body)):
             bad.append(f"{where}: an element of the other language")
         for ld in re.findall(r'<script type="application/ld\+json">(.*?)</script>', t, re.S):
             try:

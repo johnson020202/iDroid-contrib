@@ -90,10 +90,10 @@ def lang_of(attrs):
 
 
 def raw_end(text, name, start):
-    end = text.lower().find("</" + name, start)
-    if end < 0:
+    end = re.compile(rf"</{name}(?=[\t\n\f\r />])[^>]*>", re.I | re.ASCII).search(text, start)
+    if not end:
         fail(f"<{name}> without its end")
-    return text.index(">", end) + 1
+    return end.end()
 
 
 def only(text, lang):
@@ -118,7 +118,10 @@ def only(text, lang):
                 if not n:
                     fail(f"<{name}> at {text[:m.start()].count(chr(10)) + 1} without its end")
                 end = n.end()
-                if n.group(2) and n.group(2).lower() == name:
+                tag = n.group(2).lower() if n.group(2) else ""
+                if not n.group(1) and tag in RAW:
+                    end = raw_end(text, tag, end)
+                elif tag == name:
                     depth += -1 if n.group(1) else 1
         else:
             pos = m.end()

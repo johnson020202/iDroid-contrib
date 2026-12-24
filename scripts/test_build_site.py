@@ -31,6 +31,20 @@ class Languages(unittest.TestCase):
         src = '<img class="zh" src="/a.png"><script>if (a<b) x("<span class=zh>")</script><br>'
         self.assertEqual(site.only(src, "en"), '<script>if (a<b) x("<span class=zh>")</script><br>')
 
+    def test_only_ignores_raw_text_inside_removed_elements(self):
+        en = '<p class="en">Guide</p>'
+        for raw in ("script", "style"):
+            for literal in ("<div>", "</div>"):
+                with self.subTest(raw=raw, literal=literal):
+                    zh = f'<div class="zh"><div><{raw}>/* {literal} */</{raw}></div>中文</div>'
+                    self.assertEqual(site.only(zh + en, "en"), en)
+                    self.assertEqual(site.only(zh + en, "zh"), zh)
+
+    def test_only_ignores_longer_raw_end_names(self):
+        src = ('<div class="en"><style>p::after { content: "</style-guide> </div>"; }</STYLE ></div>'
+               '<p class="zh">指南</p>')
+        self.assertEqual(site.only(src, "zh"), '<p class="zh">指南</p>')
+
     def test_only_reads_class_lists(self):
         src = '<ul class="relist zh"><li>x</li></ul><ul class="relist en"><li>y</li></ul>'
         self.assertEqual(site.only(src, "en"), '<ul class="relist en"><li>y</li></ul>')

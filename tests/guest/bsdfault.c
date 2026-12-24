@@ -10,8 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -27,10 +29,15 @@
 #define BSD_setrlimit 195
 #define BSD_access_extended 284
 #define BSD_shared_region_check_np 294
+#define BSD_stat64 338
+#define BSD_fstat64 339
+#define BSD_lstat64 340
 #define BSD_stat64_extended 341
 #define BSD_fstat64_extended 343
 #define BSD_mac_syscall 381
 #define BSD_change_fdguard_np 444
+#define BSD_openbyid_np 479
+#define BSD_ulock_wait 515
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -238,6 +245,78 @@ static void check_mac_syscall_amfi(void* bad, void* ro) {
   assert(bsd(BSD_mac_syscall, (long)"AMFI", 90, (long)&args, 0, 0, 0) == -1 && errno == EFAULT);
 }
 
+static void check_stat_openbyid_ulock(void* bad, void* ro) {
+  char path[] = "/tmp/idroid-bsdfault-XXXXXX";
+  int fd = mkstemp(path);
+  assert(fd >= 0);
+
+  struct stat st;
+  assert(bsd(BSD_stat64, (long)path, (long)&st, 0, 0, 0, 0) == 0);
+  assert(bsd(BSD_lstat64, (long)path, (long)&st, 0, 0, 0, 0) == 0);
+  assert(bsd(BSD_fstat64, fd, (long)&st, 0, 0, 0, 0) == 0);
+
+  void* bad_out[] = {bad, ro, (void*)0x7fffff000000ULL};
+  for (size_t i = 0; i < 3; ++i) {
+    errno = 0;
+    assert(bsd(BSD_stat64, (long)path, (long)bad_out[i], 0, 0, 0, 0) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_lstat64, (long)path, (long)bad_out[i], 0, 0, 0, 0) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_fstat64, fd, (long)bad_out[i], 0, 0, 0, 0) == -1 && errno == EFAULT);
+  }
+  void* err_out[] = {bad, bad_out[2]};
+  for (size_t i = 0; i < 2; ++i) {
+    errno = 0;
+    assert(bsd(BSD_stat64, (long)"/nonexistent-idroid-bsdfault", (long)err_out[i], 0, 0, 0, 0) == -1 &&
+           errno == ENOENT);
+    errno = 0;
+    assert(bsd(BSD_lstat64, (long)"/nonexistent-idroid-bsdfault", (long)err_out[i], 0, 0, 0, 0) == -1 &&
+           errno == ENOENT);
+    errno = 0;
+    assert(bsd(BSD_fstat64, -1, (long)err_out[i], 0, 0, 0, 0) == -1 && errno == EBADF);
+  }
+
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                        .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) {
+    uint32_t len;
+    fsid_t fsid;
+    uint64_t ino;
+  } attr;
+  assert(getattrlist(path, &al, &attr, sizeof attr, 0) == 0);
+  fsid_t fs = attr.fsid;
+  uint64_t ino = attr.ino;
+  int byid = (int)bsd(BSD_openbyid_np, (long)&fs, (long)&ino, O_RDONLY, 0, 0, 0);
+  if (byid >= 0) {
+    close(byid);
+    errno = 0;
+    assert(bsd(BSD_openbyid_np, (long)bad, (long)&ino, O_RDONLY, 0, 0, 0) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_openbyid_np, (long)0x7fffff000000ULL, (long)&ino, O_RDONLY, 0, 0, 0) == -1 &&
+           errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_openbyid_np, (long)&fs, (long)bad, O_RDONLY, 0, 0, 0) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_openbyid_np, (long)&fs, (long)0x7fffff000000ULL, O_RDONLY, 0, 0, 0) == -1 &&
+           errno == EFAULT);
+  } else {
+    // Unprivileged macOS host lacks the open-by-id entitlement and returns EPERM;
+    // iDroid guest permits openbyid_np and exercises the EFAULT assertions above.
+    assert(errno == EPERM);
+  }
+
+  uint64_t uval = 1;
+  assert(bsd(BSD_ulock_wait, 5 /*UL_COMPARE_AND_WAIT64*/, (long)&uval, 2, 0, 0, 0) == 0);
+  errno = 0;
+  assert(bsd(BSD_ulock_wait, 5, (long)bad, 0, 0, 0, 0) == -1 && errno == EFAULT);
+  errno = 0;
+  assert(bsd(BSD_ulock_wait, 5, (long)0x7fffff000000ULL, 0, 0, 0, 0) == -1 && errno == EFAULT);
+  assert(bsd(BSD_ulock_wait, 5 | 0x01000000 /*ULF_NO_ERRNO*/, (long)bad, 0, 0, 0, 0) == -EFAULT);
+
+  close(fd);
+  unlink(path);
+}
+
 int main(void) {
   size_t page = (size_t)getpagesize();
   void* bad = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -252,6 +331,7 @@ int main(void) {
   check_access_extended(bad, ro);
   check_change_fdguard(bad, ro);
   check_mac_syscall_amfi(bad, ro);
+  check_stat_openbyid_ulock(bad, ro);
 
   assert(munmap(bad, page) == 0);
   assert(munmap(ro, page) == 0);

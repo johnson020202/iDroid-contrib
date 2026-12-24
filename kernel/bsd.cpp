@@ -1062,7 +1062,6 @@ void stat_volume(const char* host, d::stat64_* st) {
 }
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
-  if (!vm::range_in_guest(out, sizeof(d::stat64_))) return Sys::fail(d::EFAULT_);
   struct stat st;
   int r;
   if (pre_st) {
@@ -1071,13 +1070,14 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   } else {
     r = follow ? stat(host_path, &st) : lstat(host_path, &st);
   }
+  d::stat64_ out_st{};
   bool raw;
   uint32_t rdev;
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
     disk_stat(&st, raw, rdev);
-    d::stat_from_linux(st, gp<d::stat64_>(out));
-    gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
-    return Sys::ok();
+    d::stat_from_linux(st, &out_st);
+    out_st.rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    return copy_out(out, &out_st, sizeof out_st) ? Sys::ok() : Sys::fail(d::EFAULT_);
   }
   if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
     memset(&st, 0, sizeof st);
@@ -1086,19 +1086,19 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
     st.st_ino = 0x3fe;
     st.st_rdev = 0x0f01;
     st.st_blksize = 4096;
-    d::stat_from_linux(st, gp<d::stat64_>(out));
-    return Sys::ok();
+    d::stat_from_linux(st, &out_st);
+    return copy_out(out, &out_st, sizeof out_st) ? Sys::ok() : Sys::fail(d::EFAULT_);
   }
   if (r != 0) return Sys::fail(d::err(errno));
   d::apply_guest_mode(st, host_path, -1, follow);
   d::sealed_volume_times(host_path, st);
-  d::stat_from_linux(st, gp<d::stat64_>(out));
-  gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
+  d::stat_from_linux(st, &out_st);
+  out_st.flags = d::get_guest_flags(host_path, -1, follow);
   if (int64_t sec, nsec; (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
                          d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
-    gp<d::stat64_>(out)->birthtime = {sec, nsec};
-  stat_volume(host_path, gp<d::stat64_>(out));
-  return Sys::ok();
+    out_st.birthtime = {sec, nsec};
+  stat_volume(host_path, &out_st);
+  return copy_out(out, &out_st, sizeof out_st) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
 int linux_prot(uint64_t p) { return static_cast<int>(p & 7); }
@@ -1545,7 +1545,7 @@ Sys do_fcntl(const uint64_t* a) {
       if (cmd == 97 && arg) {
         // fsignatures_t.fs_file_start <- end of the signed range: say the whole file
         struct stat st;
-        if (fstat(fd, &st) == 0) memcpy(gp<uint8_t>(arg), &st.st_size, 8);
+        if (fstat(fd, &st) == 0 && !copy_out(arg, &st.st_size, 8)) return Sys::fail(d::EFAULT_);
       }
       return Sys::ok();
     case 83: {  // F_ADDFILESIGS_FOR_DYLD_SIM: dyld_sim hands over its signature and reads back
@@ -2747,7 +2747,7 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   if (!vm::range_in_guest(addr, ulock_64(type) ? 8 : 4)) return ulock_result(op, d::EFAULT_);
   if (ulock_64(type)) {
     uint64_t cur;
-    memcpy(&cur, gp<uint8_t>(addr), 8);
+    if (!copy_in(&cur, addr, sizeof cur)) return ulock_result(op, d::EFAULT_);
     if (cur != value) return ulock_result(op, 0);
   }
   struct timespec ts, *tp = nullptr;
@@ -2834,8 +2834,9 @@ static bool is_loopback_addr(const sockaddr_storage& ss) {
 }
 
 static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
-  if (!addr || len < 8 || !vm::range_in_guest(addr, len < 28 ? len : 28)) return false;
-  const auto* p = gp<uint8_t>(addr);
+  uint8_t p[28];
+  size_t need = len < sizeof p ? len : sizeof p;
+  if (!addr || len < 8 || !copy_in(p, addr, need)) return false;
   uint8_t af = p[1];
   if (af == 2 /*AF_INET*/ && len >= 8) return p[4] == 127;
   if (af == 30 /*Darwin AF_INET6*/ && len >= 24) {
@@ -3179,7 +3180,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return r;
     }
     case B_fstat64: {
-      if (!vm::range_in_guest(a[1], sizeof(d::stat64_))) return Sys::fail(d::EFAULT_);
       int fd = static_cast<int>(a[0]);
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
@@ -3193,31 +3193,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         ssize_t n = readlink(proc, hp_buf, sizeof hp_buf - 1);
         if (n > 0) { hp_buf[n] = 0; hp = hp_buf; }
       }
+      d::stat64_ out_st{};
       // (Whether it was opened by its block or its raw name is not kept: raw.)
       uint32_t rdev;
       if (S_ISREG(st.st_mode) && host_path_is_disk(hp, &rdev)) {
         disk_stat(&st, true, rdev);
-        d::stat_from_linux(st, gp<d::stat64_>(a[1]));
-        gp<d::stat64_>(a[1])->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
-        return Sys::ok();
+        d::stat_from_linux(st, &out_st);
+        out_st.rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+        return copy_out(a[1], &out_st, sizeof out_st) ? Sys::ok() : Sys::fail(d::EFAULT_);
       }
       d::apply_guest_mode(st, hp, fd);
       if (hp) d::sealed_volume_times(hp, st);
-      d::stat_from_linux(st, gp<d::stat64_>(a[1]));
-      gp<d::stat64_>(a[1])->flags = d::get_guest_flags(hp, fd);
+      d::stat_from_linux(st, &out_st);
+      out_st.flags = d::get_guest_flags(hp, fd);
       // Only regular files and directories keep a creation time (darwin.h set_guest_crtime):
       // nothing is looked up for a pipe's, a socket's or a terminal's.
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
         if (int64_t sec, nsec; d::get_guest_crtime(hp, fd, true, &sec, &nsec))
-          gp<d::stat64_>(a[1])->birthtime = {sec, nsec};
+          out_st.birthtime = {sec, nsec};
       }
       // A symbolic link opened with O_SYMLINK is on its volume too: lstat says so, and
       // copyfile refuses a link whose fstat and lstat differ ("changed behind our feet").
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        if (hp) stat_volume(hp, gp<d::stat64_>(a[1]));
-        else if (int32_t dev = volume_dev(fd); dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
+        if (hp) stat_volume(hp, &out_st);
+        else if (int32_t dev = volume_dev(fd); dev >= 0) out_st.dev = dev;
       }
-      return Sys::ok();
+      return copy_out(a[1], &out_st, sizeof out_st) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
       // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
@@ -3949,8 +3950,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // rootless_set_storage_class: {int64_t fd, const char* storage_class}. Writes the
         // com.apple.rootless extended attribute checked by rootless_check_datavault_flag.
         uint64_t args[2];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         int fd = static_cast<int>(args[0]);
         if (!args[1]) return Sys::fail(d::EINVAL_);
         const char* sc = gstr(args[1]);
@@ -4086,32 +4086,40 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_sysctl: return sysctl(c, a);
     case B_sysctlbyname: return sysctlbyname(c, a);
     case B_bsdthread_register: {
-      threads::g_reg.thread_start = a[0];
-      threads::g_reg.wqthread = a[1];
-      threads::g_reg.pthread_size = a[2];
-      threads::g_reg.dispatchqueue_offset = a[5];
-      if (a[3] && a[4] >= 16 && vm::range_in_guest(a[3], 16)) {
-        memcpy(&threads::g_reg.dispatchqueue_offset, gp<uint8_t>(a[3]) + 8, 8);
+      uint64_t dq_off = a[5];
+      if (a[3] && a[4] >= 16) {
+        if (a[3] > UINT64_MAX - 16 || !copy_in(&dq_off, a[3] + 8, sizeof dq_off))
+          return Sys::fail(d::EFAULT_);
       }
-      set_dispatchqueue_offset(threads::g_reg.dispatchqueue_offset);
+      uint32_t tsd_off = threads::g_reg.tsd_offset;
+      uint32_t mts_off = threads::g_reg.mach_thread_self_offset;
+      const bool app = proc::spawned_as_app();
       if (a[3] && a[4] >= 56) {
-        uint8_t* data = gp<uint8_t>(a[3]);
-        memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
-        memcpy(&threads::g_reg.mach_thread_self_offset, data + 32, 4);
+        if (a[3] > UINT64_MAX - 56 ||
+            !copy_in(&tsd_off, a[3] + 24, sizeof tsd_off) ||
+            !copy_in(&mts_off, a[3] + 32, sizeof mts_off))
+          return Sys::fail(d::EFAULT_);
         // main_qos: the main thread's QoS as a pthread priority (1 << (8 + class - 1), the
         // relative priority 0xff). As XNU starts it: user-interactive (class 6) where the
         // process was spawned as an app, otherwise the legacy class (4: qos_class_main() is then
         // QOS_CLASS_DEFAULT, never unspecified).
-        const bool app = proc::spawned_as_app();
         uint64_t main_qos = qos_nice::main_priority(app), hint = 0x16f000000ull;
-        memcpy(data + 16, &main_qos, 8);
-        memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
-        memcpy(data + 48, &policy, 4);
+        if (!copy_out(a[3] + 16, &main_qos, sizeof main_qos) ||
+            !copy_out(a[3] + 40, &hint, sizeof hint) ||
+            !copy_out(a[3] + 48, &policy, sizeof policy))
+          return Sys::fail(d::EFAULT_);
         // An app's main thread draws its frames: the GPU's host gives it the frame's
         // performance hint (gpu.h).
         if (app) gpu::frame_thread();
       }
+      threads::g_reg.thread_start = a[0];
+      threads::g_reg.wqthread = a[1];
+      threads::g_reg.pthread_size = a[2];
+      threads::g_reg.dispatchqueue_offset = dq_off;
+      threads::g_reg.tsd_offset = tsd_off;
+      threads::g_reg.mach_thread_self_offset = mts_off;
+      set_dispatchqueue_offset(dq_off);
       threads::registered();
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
@@ -4240,11 +4248,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       //
       // XNU reads the two as the separate pointers the call declares, answers the descriptor as
       // the call's own result, and leaves both inputs as the caller wrote them.
-      if (!vm::range_in_guest(a[0], 8) || !vm::range_in_guest(a[1], 8)) return Sys::fail(d::EFAULT_);
-      int32_t fsid;
+      uint32_t fsid_pair[2];
       uint64_t ino;
-      memcpy(&fsid, gp<uint8_t>(a[0]), 4);
-      memcpy(&ino, gp<uint8_t>(a[1]), 8);
+      if (!copy_in(fsid_pair, a[0], sizeof fsid_pair) || !copy_in(&ino, a[1], sizeof ino))
+        return Sys::fail(d::EFAULT_);
+      int32_t fsid = static_cast<int32_t>(fsid_pair[0]);
       int dflags = static_cast<int>(a[2]);
       // O_EVTONLY opens a descriptor to be told of changes to; only its number is used
       // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.

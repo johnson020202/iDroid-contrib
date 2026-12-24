@@ -213,3 +213,110 @@ func TestPackageServiceRestoresJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncPackageServicesRejectsSymlinks(t *testing.T) {
+	manifest := map[string]any{
+		"IOClass": "org_example_SymDriver",
+		"Socket":  "/var/jb/var/run/sym.sock",
+	}
+
+	t.Run("symlinked manifest dir is skipped", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		if err := writePlist(filepath.Join(outside, "a.plist"), manifest); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(root, "private"+packageServiceDir)
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncPackageServices(root, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, packageServicesPath)); !os.IsNotExist(err) {
+			t.Errorf("package-services.bin created from symlinked manifest dir: %v", err)
+		}
+	})
+
+	t.Run("symlinked cache parent is rejected on write and remove", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		manifests := filepath.Join(root, "private"+packageServiceDir)
+		if err := os.MkdirAll(manifests, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(filepath.Join(manifests, "a.plist"), manifest); err != nil {
+			t.Fatal(err)
+		}
+		parentLink := filepath.Join(root, filepath.Dir(packageServicesPath))
+		if err := os.MkdirAll(filepath.Dir(parentLink), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, parentLink); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncPackageServices(root, true); err == nil {
+			t.Error("expected error writing through symlinked cache dir")
+		}
+		outFile := filepath.Join(outside, filepath.Base(packageServicesPath))
+		if _, err := os.Lstat(outFile); !os.IsNotExist(err) {
+			t.Errorf("file escaped into outside dir: %v", err)
+		}
+		if err := os.WriteFile(outFile, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncPackageServices(root, false); err == nil {
+			t.Error("expected error removing through symlinked cache dir")
+		}
+		if got, err := os.ReadFile(outFile); err != nil || string(got) != "keep" {
+			t.Errorf("outside file changed or removed: %q, %v", got, err)
+		}
+	})
+
+	t.Run("leaf symlink is replaced on write and unlinked on remove", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		manifests := filepath.Join(root, "private"+packageServiceDir)
+		if err := os.MkdirAll(manifests, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(filepath.Join(manifests, "a.plist"), manifest); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(outside, "target")
+		if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(root, packageServicesPath)
+		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, out); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncPackageServices(root, true); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+			t.Errorf("outside target modified: %q, %v", got, err)
+		}
+		if fi, err := os.Lstat(out); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("package-services.bin not replaced by regular file: %v, %v", fi, err)
+		}
+		if err := os.Remove(out); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "missing"), out); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncPackageServices(root, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(out); !os.IsNotExist(err) {
+			t.Errorf("broken symlink was not removed: %v", err)
+		}
+	})
+}

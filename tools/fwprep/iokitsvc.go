@@ -182,7 +182,10 @@ func readPackageService(path string) (*packageService, error) {
 // packageServices reads the manifests, in their files' order. Of two for one class the
 // first is kept.
 func packageServices(root string) []*packageService {
-	dir := filepath.Join(root, "private", packageServiceDir)
+	dir, ok, err := realDirWithin(root, "private"+packageServiceDir)
+	if err != nil || !ok {
+		return nil
+	}
 	entries, err := os.ReadDir(dir) // (sorted by name)
 	if err != nil {
 		return nil
@@ -215,7 +218,6 @@ func packageServices(root string) []*packageService {
 // name, the ones fwprep disables on this kind of device. No other job is a package's to
 // change.
 func syncPackageServices(root string, enable bool) (map[string]bool, error) {
-	path := filepath.Join(root, packageServicesPath)
 	var want []byte
 	restored := map[string]bool{}
 	if enable {
@@ -242,27 +244,69 @@ func syncPackageServices(root string, enable bool) (map[string]bool, error) {
 			want = serializeRegistry(vDict{{"services", list}})
 		}
 	}
-	return restored, writePackageServices(path, want)
+	return restored, writePackageServices(root, want)
 }
 
-func writePackageServices(path string, want []byte) error {
-	have, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
+// packageServicesParent resolves relDir under root component by component without crossing
+// symlinks. When create is false, missing components return ("", false, nil); any existing
+// symlink or non-directory component returns an error.
+func packageServicesParent(root, relDir string, create bool) (string, bool, error) {
+	cur := root
+	for _, part := range strings.Split(relDir, "/") {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			if !create {
+				return "", false, nil
+			}
+			if err := os.Mkdir(cur, 0o755); err != nil {
+				return "", false, err
+			}
+			continue
+		}
+		if err != nil {
+			return "", false, err
+		}
+		if !info.IsDir() {
+			return "", false, fmt.Errorf("%s: not a real directory", relDir)
+		}
+	}
+	return cur, true, nil
+}
+
+func writePackageServices(root string, want []byte) error {
+	relDir := filepath.ToSlash(filepath.Dir(packageServicesPath))
+	base := filepath.Base(packageServicesPath)
+	if want == nil {
+		dir, ok, err := packageServicesParent(root, relDir, false)
+		if err != nil || !ok {
+			return err
+		}
+		p := filepath.Join(dir, base)
+		if _, err := os.Lstat(p); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		return os.Remove(p)
+	}
+	dir, _, err := packageServicesParent(root, relDir, true)
+	if err != nil {
 		return err
 	}
-	if want == nil {
-		if os.IsNotExist(err) {
+	p := filepath.Join(dir, base)
+	if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() {
+		if have, rerr := os.ReadFile(p); rerr == nil && bytes.Equal(have, want) {
 			return nil
 		}
-		return os.Remove(path)
-	}
-	if err == nil && bytes.Equal(have, want) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return writeFileAtomic(path, want)
+	return writeFileAtomic(p, want)
 }
 
 func restoredOnDemand(job map[string]any) bool {

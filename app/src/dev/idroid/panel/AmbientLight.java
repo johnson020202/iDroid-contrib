@@ -24,16 +24,24 @@ final class AmbientLight implements SensorEventListener {
     // reports every 100 ms; its on-change twin can stay silent for minutes while the light moves.
     private static final String[] CCT_TYPES = {"xiaomi.sensor.front_cct_strm", "xiaomi.sensor.front_cct"};
 
+    interface Sink {
+        void sensor(long nanos, int sensor, float x, float y, float z);
+    }
+
     private final SensorManager manager;
-    private final PanelLink link;
+    private final Sink sink;
     private final Handler handler;
     private final Sensor lux, cct;
     private int micros;  // what it is on at; 0: off (guarded by this)
     private float lastLux = -1, lastKelvin = DAYLIGHT_K;  // guarded by this
 
     AmbientLight(SensorManager manager, PanelLink link, Handler handler) {
+        this(manager, link::sensor, handler);
+    }
+
+    AmbientLight(SensorManager manager, Sink sink, Handler handler) {
         this.manager = manager;
-        this.link = link;
+        this.sink = sink;
         this.handler = handler;
         lux = manager.getDefaultSensor(Sensor.TYPE_LIGHT);
         Sensor colour = null;
@@ -82,7 +90,7 @@ final class AmbientLight implements SensorEventListener {
         float[] xyz = updateSample(cct != null && e.sensor == cct, e.values[0]);
         if (xyz == null) return;
         long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
-        link.sensor(nanos, MotionSensors.AMBIENT_LIGHT, xyz[0], xyz[1], xyz[2]);
+        sink.sensor(nanos, MotionSensors.AMBIENT_LIGHT, xyz[0], xyz[1], xyz[2]);
     }
 
     synchronized float[] updateSample(boolean isCct, float value) {

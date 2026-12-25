@@ -12,12 +12,55 @@ import android.os.Looper;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Device test for AmbientLight state resets, stop gating, and non-finite lux filtering. */
 public final class AmbientLightTest {
+    private static final class RecordingSink implements AmbientLight.Sink {
+        private final List<String> events = new ArrayList<>();
+        private final AtomicReference<CountDownLatch> liveLatch = new AtomicReference<>();
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        @Override
+        public synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
+            try {
+                check(sensor == MotionSensors.AMBIENT_LIGHT, "unexpected sensor id: " + sensor);
+                check(Float.isFinite(x) && Float.isFinite(y) && Float.isFinite(z),
+                        "non-finite XYZ delivered: " + x + "," + y + "," + z);
+                check(x >= 0f && y >= 0f && z >= 0f,
+                        "negative XYZ delivered: " + x + "," + y + "," + z);
+                events.add(sensor + "@" + nanos + ":" + x + "," + y + "," + z);
+            } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+            } finally {
+                CountDownLatch latch = liveLatch.get();
+                if (latch != null) latch.countDown();
+            }
+        }
+
+        void rethrowIfFailed() throws Exception {
+            Throwable t = failure.get();
+            if (t instanceof Error) throw (Error) t;
+            if (t instanceof Exception) throw (Exception) t;
+        }
+
+        synchronized void clear() {
+            events.clear();
+            failure.set(null);
+        }
+
+        void expectLive(CountDownLatch latch) {
+            liveLatch.set(latch);
+        }
+
+        synchronized List<String> snapshot() {
+            return new ArrayList<>(events);
+        }
+    }
     private static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError(msg);
     }
@@ -54,8 +97,8 @@ public final class AmbientLightTest {
         CountDownLatch blocked = new CountDownLatch(1);
         try {
             Handler h = new Handler(ht.getLooper());
-            PanelLink link = new PanelLink();
-            AmbientLight al = new AmbientLight(sm, link, h);
+            RecordingSink sink = new RecordingSink();
+            AmbientLight al = new AmbientLight(sm, sink, h);
             Field luxF = AmbientLight.class.getDeclaredField("lux");
             luxF.setAccessible(true);
             Field cctF = AmbientLight.class.getDeclaredField("cct");
@@ -131,7 +174,7 @@ public final class AmbientLightTest {
                     && close(fresh2[2], expectedDay2[2]), "lux after rate(0)+restart must use reset daylight Kelvin");
 
             // Verify onSensorChanged with real SensorEvent objects (null/empty/NaN/Inf/post-off).
-            link.clear();
+            sink.clear();
             al.onSensorChanged(null);
             al.onSensorChanged(makeEvent(lux, 1000L));
             al.onSensorChanged(makeEvent(lux, 2000L, Float.NaN));
@@ -139,19 +182,25 @@ public final class AmbientLightTest {
             al.off();
             al.onSensorChanged(makeEvent(lux, 4000L, 123f));
             if (cct != null) al.onSensorChanged(makeEvent(cct, 5000L, 3000f));
-            check(link.snapshot().isEmpty(), "bad and post-off events must emit nothing");
+            sink.rethrowIfFailed();
+            check(sink.snapshot().isEmpty(), "bad and post-off events must emit nothing");
 
             // Verify live hardware delivery on this device.
-            link.clear();
+            sink.clear();
+            CountDownLatch liveLatch = new CountDownLatch(1);
+            sink.expectLive(liveLatch);
             al.rate(50_000);
             gate.countDown();
-            Thread.sleep(600);
+            boolean gotLive = liveLatch.await(3, TimeUnit.SECONDS);
             al.off();
-            List<String> live = link.snapshot();
+            sink.expectLive(null);
+            sink.rethrowIfFailed();
+            List<String> live = sink.snapshot();
+            check(gotLive && !live.isEmpty(), "expected at least one live ambient light sample");
             System.out.println("AmbientLightTest: ok (lux=" + lux.getName()
                     + ", cct=" + (cct != null ? cct.getName() : "none")
                     + ", liveEvents=" + live.size()
-                    + (live.isEmpty() ? "" : ", last=" + live.get(live.size() - 1)) + ")");
+                    + ", last=" + live.get(live.size() - 1) + ")");
         } finally {
             gate.countDown();
             ht.quitSafely();

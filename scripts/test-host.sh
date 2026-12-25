@@ -34,6 +34,7 @@ PREBUILT_TESTS="
   pathtest
   proclifecycle
   procsignaltest
+  procstatparsetest
   rcpc2test
   scalertest
   scalertransfertest
@@ -64,6 +65,7 @@ HOST_TESTS="
   netiftest
   stattest
   bsdproctest
+  procstatparsetest
   xattrtest
   pkgspawntest
   bundletest
@@ -239,6 +241,7 @@ if [ -x "$CXX" ]; then
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
   link_test sysvsemtest    tests/host/sysvsemtest.cpp "$OBJ/sysv_sem.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test bsdproctest    tests/host/bsdproctest.cpp "$OBJ/bsd_proc.o"
+  link_test procstatparsetest tests/host/procstatparsetest.cpp
   link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test darwintest     tests/host/darwintest.cpp "$OBJ/darwin.o"
@@ -753,6 +756,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/stacklayouttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/stacklayouttest.cpp -o build/host/stacklayouttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/procstatparsetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/procstatparsetest.cpp -o build/host/procstatparsetest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 build_workqtest() {

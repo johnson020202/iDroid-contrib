@@ -346,6 +346,9 @@ static void test_host_clock_sync(void) {
   mock_clock = saved_clock;
 
   // 6d. 60 fps stream keeps the tighter 30 ms preview cadence under sustained backlog.
+  // With 1/60 s frame spacing starting after an accepted frame at 1.000 (first i=1 is
+  // accepted immediately because now 1.197 >= 1.020 + 0.030), a 30 ms cadence skips every
+  // other frame (6 of 12), whereas a 60 ms cadence would skip 9 of 12.
   struct CameraPreviewPacer pacer60 = {0};
   assert(!camera_should_skip_preview(1.020, 1.000, true, &pacer60));
   int skipped60 = 0;
@@ -354,7 +357,8 @@ static void test_host_clock_sync(void) {
     double now = pts + 0.180;
     if (camera_should_skip_preview(now, pts, true, &pacer60)) skipped60++;
   }
-  assert(skipped60 > 0 && skipped60 < 12);
+  assert(pacer60.frame_interval > 0.010 && pacer60.frame_interval < 0.025);
+  assert(skipped60 == 6);
 
   mock_clock_enabled = false;
 }

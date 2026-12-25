@@ -20,6 +20,7 @@ import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.SystemClock;
 
 import java.io.EOFException;
 import java.io.File;
@@ -80,6 +81,7 @@ final class WifiLink {
 
     private final Context app;
     private final Object lock = new Object();
+    private final WifiScanGate scanGate = new WifiScanGate();
     private final LinkedHashMap<Network, NetEntry> wifiNetworks = new LinkedHashMap<>();
     // Callbacks can arrive before the initial active-network query returns.
     // Only a committed update or a loss supersedes the seed. A callback
@@ -208,7 +210,7 @@ final class WifiLink {
             @Override
             public void onReceive(Context context, Intent intent) {
                 if (intent != null && WifiManager.SCAN_RESULTS_AVAILABLE_ACTION.equals(intent.getAction())) {
-                    publishScans();
+                    publishScans(false);
                 } else {
                     publish();
                 }
@@ -241,7 +243,7 @@ final class WifiLink {
         // so ikernel's initial wifi::wait_for_report() receives the link state right away.
         publish();
         t.start();
-        publishScans();
+        publishScans(false);
     }
 
     private void shutdown() {
@@ -681,7 +683,7 @@ final class WifiLink {
     }
 
     @SuppressWarnings("deprecation")
-    private void publishScans() {
+    private void publishScans(boolean skipPlatformFallback) {
         final int seq;
         synchronized (lock) {
             if (!started) return;
@@ -689,12 +691,14 @@ final class WifiLink {
         }
         List<ScanResult> raw = useHostPrivilege()
                 ? HostPrivilege.getPrivilegedWifiScanResults() : null;
-        if (raw == null) {
+        if (raw == null && !skipPlatformFallback && canAttemptScan()) {
             WifiManager wm = app.getSystemService(WifiManager.class);
             if (wm != null) {
                 try {
                     raw = wm.getScanResults();
+                    scanGate.onAllowed();
                 } catch (SecurityException ignored) {
+                    scanGate.onDenied(SystemClock.elapsedRealtime());
                     raw = null;
                 }
             }
@@ -764,16 +768,23 @@ final class WifiLink {
         if (op == CMD_APPROVE_CARPLAY) CarPlay.approve(arg);
         if (op == CMD_SCAN) {
             boolean startedScan = useHostPrivilege() && HostPrivilege.startWifiScan();
+            boolean skipFallbackScan = false;
             if (!startedScan) {
-                WifiManager wm = app.getSystemService(WifiManager.class);
-                if (wm != null) {
-                    try {
-                        wm.startScan();
-                    } catch (SecurityException ignored) {
+                if (canAttemptScan()) {
+                    WifiManager wm = app.getSystemService(WifiManager.class);
+                    if (wm != null) {
+                        try {
+                            if (wm.startScan()) scanGate.onAllowed();
+                        } catch (SecurityException ignored) {
+                            scanGate.onDenied(SystemClock.elapsedRealtime());
+                            skipFallbackScan = true;
+                        }
                     }
+                } else {
+                    skipFallbackScan = true;
                 }
             }
-            publishScans();
+            publishScans(skipFallbackScan);
         }
     }
 
@@ -801,6 +812,10 @@ final class WifiLink {
             return null;
         }
         return out;
+    }
+
+    private boolean canAttemptScan() {
+        return scanGate.canQuery(allowDisplayIdentity(), SystemClock.elapsedRealtime());
     }
 
     private boolean allowDisplayIdentity() {

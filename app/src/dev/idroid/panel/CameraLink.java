@@ -1173,12 +1173,7 @@ final class CameraLink implements Closeable {
                     stillReader = makeReader(client, out, still, 1);
                 }
             }
-            Float appliedZoom = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? zoomRatio : null;
-            float[] cal = client.sendCalibration && client.sentPreview == null
-                    ? activeCalibration(activity.getSystemService(CameraManager.class), source,
-                            rotationDegrees, appliedZoom)
-                    : null;
-            configureSessionOrRetry(client, request, cal);
+            configureSessionOrRetry(client, source, request, rotationDegrees);
         } catch (IOException | CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.w("iDroidCamera", "Preview configuration failed", e);
             // The camera went while it was being set up, or the guest's end failed.
@@ -1187,10 +1182,11 @@ final class CameraLink implements Closeable {
         }
     }
 
-    private void configureSessionOrRetry(Client client, Request request, float[] cal) throws CameraAccessException, IOException {
+    private void configureSessionOrRetry(Client client, Source source, Request request, int rotationDegrees)
+            throws CameraAccessException, IOException {
         while (true) {
             try {
-                configureSession(client, request, cal);
+                configureSession(client, source, request, rotationDegrees);
                 return;
             } catch (IllegalArgumentException e) {
                 if (!stepDownConfiguration(client)) {
@@ -1201,7 +1197,8 @@ final class CameraLink implements Closeable {
         }
     }
 
-    private void configureSession(Client client, Request request, float[] cal) throws CameraAccessException {
+    private void configureSession(Client client, Source source, Request request, int rotationDegrees)
+            throws CameraAccessException {
         List<Surface> targets = new ArrayList<>();
         targets.add(reader.getSurface());
         if (stillReader != null) targets.add(stillReader.getSurface());
@@ -1238,6 +1235,11 @@ final class CameraLink implements Closeable {
                     for (ImageReader src : new ImageReader[]{reader, still})
                         dimensions.putInt(swap ? src.getHeight() : src.getWidth()).putInt(swap ? src.getWidth() : src.getHeight());
                     if (client.sendCalibration) {
+                        Float effectiveZoom = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? zoomRatio : null;
+                        float[] cal = client.sentPreview == null
+                                ? activeCalibration(activity.getSystemService(CameraManager.class), source,
+                                        rotationDegrees, effectiveZoom)
+                                : null;
                         dimensions.putFloat(cal != null && cal.length >= 3 ? cal[0] : 0f);
                         dimensions.putFloat(cal != null && cal.length >= 3 ? cal[1] : 0f);
                         dimensions.putFloat(cal != null && cal.length >= 3 ? cal[2] : 0f);
@@ -1274,7 +1276,7 @@ final class CameraLink implements Closeable {
                         disconnect(client.socket);
                         return;
                     }
-                    configureSessionOrRetry(client, request, cal);
+                    configureSessionOrRetry(client, source, request, rotationDegrees);
                 }
                 catch (IOException | CameraAccessException | IllegalStateException | IllegalArgumentException e) { disconnect(client.socket); }
             }

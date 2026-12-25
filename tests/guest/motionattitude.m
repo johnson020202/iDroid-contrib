@@ -51,6 +51,35 @@ int main(void) {
         if (!item || !near(item.timestamp, now - 0.020)) return 1;
       }
     }
+    // Magnetic field calibration accuracy must stay within Core Motion's [-1, 2] range.
+    const struct {
+      uint32_t valid;
+      int32_t raw;
+      int expected;
+    } calCases[] = {
+      {1u << Rotation, 3, CMMagneticFieldCalibrationAccuracyUncalibrated},
+      {(1u << Rotation) | (1u << Magnetometer), -1, CMMagneticFieldCalibrationAccuracyUncalibrated},
+      {(1u << Rotation) | (1u << Magnetometer), 0, CMMagneticFieldCalibrationAccuracyUncalibrated},
+      {(1u << Rotation) | (1u << Magnetometer), 1, CMMagneticFieldCalibrationAccuracyLow},
+      {(1u << Rotation) | (1u << Magnetometer), 2, CMMagneticFieldCalibrationAccuracyMedium},
+      {(1u << Rotation) | (1u << Magnetometer), 3, CMMagneticFieldCalibrationAccuracyHigh},
+      {(1u << Rotation) | (1u << Magnetometer), 4, CMMagneticFieldCalibrationAccuracyHigh},
+    };
+    reader.kind = DeviceMotion;
+    reader.frame = CMAttitudeReferenceFrameXArbitraryZVertical;
+    for (size_t i = 0; i < sizeof(calCases) / sizeof(calCases[0]); ++i) {
+      MotionSample c = {.valid = calCases[i].valid, .w = 1, .accuracy = calCases[i].raw};
+      PanelMotion *m = [reader convert:c uptime:10];
+      if (!m || m.magneticField.accuracy != calCases[i].expected ||
+          m.magneticFieldCalibrationLevel != calCases[i].expected) {
+        printf("failed cal valid=%u raw=%d got=%d level=%d expected=%d\n",
+               calCases[i].valid, calCases[i].raw,
+               m ? (int)m.magneticField.accuracy : -99,
+               m ? m.magneticFieldCalibrationLevel : -99,
+               calCases[i].expected);
+        return 1;
+      }
+    }
     puts("done");
   }
   return 0;

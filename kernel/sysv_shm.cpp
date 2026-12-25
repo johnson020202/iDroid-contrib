@@ -219,7 +219,11 @@ Sys get(int32_t key, uint64_t size, int flags) {
   if (!backing_path(slot_of(*empty), seq, hp, sizeof hp)) return Sys::fail(d::ENAMETOOLONG_);
   {
     Hold open_guard(trap::g_open_lock);
-    if (mkdir(path::shm_dir(), 0777) == 0) chmod(path::shm_dir(), 0777);
+    if (mkdir(path::shm_dir(), 0700) == 0) {
+      if (chmod(path::shm_dir(), 0700) != 0) return Sys::fail(d::err(errno));
+    } else if (errno != EEXIST) {
+      return Sys::fail(d::err(errno));
+    }
     int fd = open(hp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0 && errno == EEXIST) {
       unlink(hp);

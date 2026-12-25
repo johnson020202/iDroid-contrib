@@ -324,13 +324,16 @@ static void check_concurrent_fork_sync() {
   auto am = sv::attach(main_id, 0, 0);
   check(!am.err && am.v0 != 0, "attach main segment before concurrent fork");
   const uint64_t main_addr = am.v0;
+  const uint64_t work_addr = g_arena_base + 16 * vm::kPage;
+  const size_t work_page = 16;
 
   std::atomic<bool> stop{false};
   std::atomic<bool> worker_ok{true};
+  std::atomic<uint32_t> worker_cycles{0};
   std::thread worker([&] {
     while (!stop.load(std::memory_order_relaxed)) {
-      auto aw = sv::attach(work_id, 0, 0);
-      if (aw.err || !aw.v0) {
+      auto aw = sv::attach(work_id, work_addr, 0);
+      if (aw.err || aw.v0 != work_addr) {
         worker_ok.store(false, std::memory_order_relaxed);
         break;
       }
@@ -338,8 +341,13 @@ static void check_concurrent_fork_sync() {
         worker_ok.store(false, std::memory_order_relaxed);
         break;
       }
+      worker_cycles.fetch_add(1, std::memory_order_release);
     }
   });
+  while (worker_cycles.load(std::memory_order_acquire) == 0 &&
+         worker_ok.load(std::memory_order_relaxed)) {
+    std::this_thread::yield();
+  }
 
   bool forks_ok = true;
   for (int i = 0; i < 20; ++i) {
@@ -353,6 +361,9 @@ static void check_concurrent_fork_sync() {
       g_pid = child_guest_pid;
       if (!inh) _exit(2);
       if (sv::detach(main_addr).err) _exit(3);
+      const bool work_mapped = g_page_used[work_page];
+      auto wd = sv::detach(work_addr);
+      if (work_mapped ? wd.err != 0 : wd.err != d::EINVAL_) _exit(4);
       sv::release(child_guest_pid);
       _exit(0);
     }

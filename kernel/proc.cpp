@@ -56,6 +56,7 @@
 #include "shm.h"
 #include "signals.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -391,6 +392,7 @@ void release_slot(Proc& p) {
 // or task slot. A reaper repeats this cleanup if a process died in it.
 void release_process_state(int32_t pid) {
   sysv_sem::release(pid);
+  sysv_shm::release(pid);
   iokit::release_process(pid);
 }
 
@@ -1486,6 +1488,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   bsd_aio::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+  sysv_shm::release(self_pid());
   iosurface::reset();
   commpage::install();
   loader::Image exe;
@@ -3119,9 +3122,14 @@ trap::Sys fork() {
     fork_wakes.bump();
   }
   fork_wakes.send();
+  if (!sysv_shm::inherit(self_pid(), pid)) {
+    discard_child(pslot, slot, pid);
+    return trap::Sys::fail(d::ENOMEM_);
+  }
   pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
+    sysv_shm::release(pid);
     discard_child(pslot, slot, pid);
     return trap::Sys::fail(d::err(e));
   }

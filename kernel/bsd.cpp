@@ -75,6 +75,7 @@
 #include "shm.h"
 #include "signals.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 #include "threads.h"
 #include "ipc.h"
 #include "isa_compat.h"
@@ -4023,6 +4024,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_semget: return sysv_sem::get(a[0], a[1], a[2]);
     case B_semctl: return sysv_sem::control(a[0], a[1], a[2], a[3]);
     case B_semop: return sysv_sem::operate(a[0], a[1], a[2]);
+    case B_shmget: return sysv_shm::get(static_cast<int32_t>(a[0]), a[1], static_cast<int>(a[2]));
+    case B_shmat: return sysv_shm::attach(static_cast<int>(a[0]), a[1], static_cast<int>(a[2]));
+    case B_shmdt: return sysv_shm::detach(a[0]);
+    case B_shmctl: return sysv_shm::control(static_cast<int>(a[0]), static_cast<int>(a[1]), a[2]);
     case B_getpid: return Sys::ok(static_cast<uint64_t>(proc::self_pid()));
     case B_getppid: return proc::getppid();
     case B_posix_spawn: return proc::posix_spawn(c, a);

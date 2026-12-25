@@ -46,6 +46,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 #include "proc.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -385,6 +386,7 @@ int main(int argc, char** argv) {
   ipc::init(first_pid);
   proc::init_first(first_pid);
   sysv_sem::init();
+  sysv_shm::init();
   proc::load_tweak_daemons();
   fileport::init();
   if (darwin::g_macos_ssv) tcp_endpoints::init();

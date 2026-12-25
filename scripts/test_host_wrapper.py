@@ -59,6 +59,7 @@ EXPECTED_HOST_ORDER = [
     "sigpendingtest",
     "semtest",
     "sysvsemtest",
+    "sysvshmtest",
     "codesigntest",
     "vmforktest",
     "knownfiletest",

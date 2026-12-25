@@ -139,28 +139,40 @@ final class LocationLink {
         boolean any = false;
         Location best = null;
         // During active CarPlay display streaming, pair direct GNSS (GPS_PROVIDER) for 1 Hz
-        // speed/course updates with FUSED_PROVIDER fallback for tunnels and garages. Otherwise
-        // try fused first when available (Android 12+), falling back to direct providers if
-        // registration fails. Isolate per-provider errors so coarse-only users or a failing
-        // provider never drop other working providers or an earlier last-known fix.
+        // speed/course updates with FUSED_PROVIDER fallback for tunnels and garages. If fine
+        // permission is held and FUSED_PROVIDER fails or is missing during CarPlay, fall back
+        // to NETWORK_PROVIDER even when GPS registration succeeded. Otherwise try fused first
+        // when available (Android 12+), falling back to direct providers if registration fails.
+        // Isolate per-provider errors so coarse-only users or a failing provider never drop
+        // other working providers or an earlier last-known fix.
+        boolean fusedOk = false;
         String[][] passes = carPlayNav
                 ? new String[][] {
                     hasFused
-                            ? new String[] {LocationManager.GPS_PROVIDER, LocationManager.FUSED_PROVIDER}
+                            ? (fine
+                                    ? new String[] {LocationManager.GPS_PROVIDER, LocationManager.FUSED_PROVIDER}
+                                    : new String[] {LocationManager.FUSED_PROVIDER})
                             : LocationProviders.direct(fine, Build.VERSION.SDK_INT),
-                    hasFused ? LocationProviders.direct(fine, Build.VERSION.SDK_INT) : new String[0],
+                    hasFused
+                            ? (fine
+                                    ? new String[] {LocationManager.NETWORK_PROVIDER}
+                                    : LocationProviders.direct(false, Build.VERSION.SDK_INT))
+                            : new String[0],
                 }
                 : new String[][] {
                     LocationProviders.primary(hasFused, fine, Build.VERSION.SDK_INT),
                     LocationProviders.fallback(hasFused, fine, Build.VERSION.SDK_INT),
                 };
-        for (String[] providers : passes) {
-            if (any || providers.length == 0) continue;
+        for (int pass = 0; pass < passes.length; pass++) {
+            String[] providers = passes[pass];
+            boolean runCarPlayFallback = pass > 0 && carPlayNav && hasFused && fine && !fusedOk;
+            if ((any && !runCarPlayFallback) || providers.length == 0) continue;
             for (String p : providers) {
                 if (available == null || !available.contains(p)) continue;
                 try {
                     lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
                     any = true;
+                    if (LocationManager.FUSED_PROVIDER.equals(p)) fusedOk = true;
                     if (resetFilter) {
                         Location known = lm.getLastKnownLocation(p);
                         // The newest by when each was made (the clock the record carries, not the

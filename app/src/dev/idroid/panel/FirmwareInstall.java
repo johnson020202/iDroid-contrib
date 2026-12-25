@@ -29,12 +29,9 @@ final class FirmwareInstall {
     private static final String TAG = "iDroid";
 
     /**
-     * The steps fwprep reports, with their weight in the whole (bytes it writes, or the
-     * like): the System volume and the cryptex are what take the time. The two sizes are
-     * the firmware's (Device.installWeights).
+     * The weights of the steps fwprep reports (system, cryptex, cache, registry, data) for the
+     * install under way or the last one (a watch has no cryptex step).
      */
-    private static final String[] STEPS = {"system", "cryptex", "cache", "registry", "data"};
-    /** The weights of the install under way, or of the last: the Device's (a watch has no cryptex step). */
     private static volatile long[] weights = Device.PHONE.installWeights;
 
     static long total() {
@@ -75,8 +72,7 @@ final class FirmwareInstall {
 
     /** The step under way, as its name in fwprep's terms, or null. */
     static String stepName() {
-        int s = status.step;
-        return s >= 0 && s < STEPS.length ? STEPS[s] : null;
+        return FirmwareProgress.stepName(status.step);
     }
 
     static String progressDetail(Context c) {
@@ -131,27 +127,16 @@ final class FirmwareInstall {
             process = b.start();
             if (stopped) process.destroyForcibly();
             if (fd != null && !stopped) sendFirmwareFd(socketPath, fd);
-            long base = 0;
-            boolean finished = false;
+            FirmwareProgress progress = new FirmwareProgress(WEIGHTS);
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
                 for (String line; (line = r.readLine()) != null; ) {
-                    String[] w = line.split(" ", 3);
-                    if (w[0].equals("step") && w.length > 1) {
-                        if (status.step >= 0) base += WEIGHTS[status.step];
-                        status.step = indexOf(w[1]);
-                        if (w[1].equals("done")) finished = true;
-                        status.done = base;
-                    } else if (w[0].equals("progress") && w.length > 2 && status.step >= 0) {
-                        long a = Long.parseLong(w[1]), t = Long.parseLong(w[2].split(" ")[0]);
-                        long weight = WEIGHTS[status.step];
-                        // Unpacking reports bytes written (and files); the others "n of t".
-                        long part = status.step <= 1 ? Math.min(a, weight) : (t > 0 ? (long) (weight * ((double) a / t)) : 0);
-                        status.done = base + part;
-                    } else if (w[0].equals("error")) {
-                        lastError = line.substring(6);
-                    }
+                    progress.accept(line);
+                    status.step = progress.step;
+                    status.done = progress.done;
                 }
             }
+            lastError = progress.lastError;
+            boolean finished = progress.finished;
             int exit = process.waitFor();
             if (stopped) {
                 status.phase = Phase.IDLE;
@@ -228,11 +213,6 @@ final class FirmwareInstall {
             }
         }
         throw new IOException("Firmware descriptor handoff failed", last);
-    }
-
-    private static int indexOf(String step) {
-        for (int i = 0; i < STEPS.length; i++) if (STEPS[i].equals(step)) return i;
-        return -1;
     }
 
     /** Deletes a file or a tree, not following links; also Kernel.finishDeleting's. */

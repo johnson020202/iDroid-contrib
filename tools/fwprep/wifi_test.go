@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -469,5 +471,112 @@ func TestWifiRemoveAcrossSets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSyncWifiServiceRejectsSymlinksFIFOAndOversized(t *testing.T) {
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "preferences.plist")
+	outsideData := []byte("keep")
+	if err := os.WriteFile(outsideFile, outsideData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked preferences.plist must fail without touching the target.
+	symFileRoot := t.TempDir()
+	symFilePath := filepath.Join(symFileRoot, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(symFilePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, symFilePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(symFileRoot, true); err == nil {
+		t.Fatal("symlinked preferences.plist was accepted")
+	}
+	if got, err := os.ReadFile(outsideFile); err != nil || !bytes.Equal(got, outsideData) {
+		t.Fatalf("outside target modified: %q, %v", got, err)
+	}
+
+	// Symlinked SystemConfiguration directory must fail without touching the target.
+	symDirRoot := t.TempDir()
+	prefsParent := filepath.Join(symDirRoot, "private/var/preferences")
+	if err := os.MkdirAll(prefsParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(prefsParent, "SystemConfiguration")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(symDirRoot, true); err == nil {
+		t.Fatal("symlinked SystemConfiguration directory was accepted")
+	}
+	if got, err := os.ReadFile(outsideFile); err != nil || !bytes.Equal(got, outsideData) {
+		t.Fatalf("outside target modified via symlinked dir: %q, %v", got, err)
+	}
+
+	// FIFO preferences.plist must fail without blocking.
+	fifoRoot := t.TempDir()
+	fifoPath := filepath.Join(fifoRoot, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(fifoPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(fifoRoot, true); err == nil {
+		t.Fatal("FIFO preferences.plist was accepted")
+	}
+
+	// Oversized regular preferences.plist must fail without altering its contents.
+	bigRoot := t.TempDir()
+	bigPath := filepath.Join(bigRoot, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(bigPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bigSize := int64(wifiPrefsMaxSize) + 1
+	f, err := os.OpenFile(bigPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(bigSize); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(bigRoot, true); err == nil {
+		t.Fatal("oversized preferences.plist was accepted")
+	}
+	if st, err := os.Stat(bigPath); err != nil || st.Size() != bigSize {
+		t.Fatalf("oversized preferences.plist altered: %v, %v", st, err)
+	}
+}
+
+func TestSyncWifiServiceZeroFilledKeepsEarlierBackup(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	earlier := []byte("earlier-corrupt")
+	if err := os.WriteFile(path+".corrupt", earlier, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zeros := make([]byte, 4096)
+	if err := os.WriteFile(path, zeros, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatalf("zero-filled preferences.plist with existing .corrupt failed: %v", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("zero-filled preferences.plist still present: %v", err)
+	}
+	if got, err := os.ReadFile(path + ".corrupt"); err != nil || !bytes.Equal(got, earlier) {
+		t.Fatalf("earlier .corrupt backup overwritten: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(path + ".corrupt.2"); err != nil || !bytes.Equal(got, zeros) {
+		t.Fatalf("second backup .corrupt.2 missing or altered: len=%d, err=%v", len(got), err)
 	}
 }

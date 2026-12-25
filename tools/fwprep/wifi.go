@@ -3,20 +3,133 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
 
 const (
-	wifiServiceID  = "dev.idroid.en0"
-	scPrefsRelPath = "private/var/preferences/SystemConfiguration/preferences.plist"
+	wifiServiceID    = "dev.idroid.en0"
+	scPrefsRelPath   = "private/var/preferences/SystemConfiguration/preferences.plist"
+	wifiPrefsMaxSize = 16 << 20
 )
+
+var (
+	errWifiNotRegular = errors.New("not a regular file")
+	errWifiTooLarge   = errors.New("file exceeds size limit")
+)
+
+func wifiOpenNoFollowDir(root, rel string) (int, error) {
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			unix.Close(fd)
+			return -1, fmt.Errorf("invalid path component %q", part)
+		}
+		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+func wifiReadRegularAt(dirfd int, name string, maxSize int64) ([]byte, os.FileMode, error) {
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, 0, errWifiNotRegular
+	}
+	if st.Size() > maxSize {
+		return nil, 0, errWifiTooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if int64(len(raw)) > maxSize {
+		return nil, 0, errWifiTooLarge
+	}
+	return raw, st.Mode().Perm(), nil
+}
+
+func wifiPickCorruptNameAt(dirfd int, base string) (string, error) {
+	var st unix.Stat_t
+	for n := 1; ; n++ {
+		name := base + ".corrupt"
+		if n > 1 {
+			name = fmt.Sprintf("%s.corrupt.%d", base, n)
+		}
+		if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+			return name, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+}
+
+func wifiWriteAtomicAt(dirfd int, name string, data []byte, perm os.FileMode) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := "." + name + ".tmp." + hex.EncodeToString(rnd[:])
+	fd, err := unix.Openat(dirfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm))
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), tmp)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := unix.Renameat(dirfd, tmp, dirfd, name); err != nil {
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	return nil
+}
 
 func wifiCmd(args []string) error {
 	fl := flag.NewFlagSet("wifi", flag.ExitOnError)
@@ -36,10 +149,19 @@ func wifiCmd(args []string) error {
 // dev.idroid.en0 so IPMonitor publishes the system proxy for the service idroid-dns
 // exposes. On a first boot before iOS creates preferences.plist, this is a no-op.
 func syncWifiService(root string, enable bool) error {
-	path := filepath.Join(root, scPrefsRelPath)
-	raw, err := os.ReadFile(path)
+	dirRel := filepath.ToSlash(filepath.Dir(scPrefsRelPath))
+	base := filepath.Base(scPrefsRelPath)
+	dirfd, err := wifiOpenNoFollowDir(root, dirRel)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer unix.Close(dirfd)
+	raw, perm, err := wifiReadRegularAt(dirfd, base, wifiPrefsMaxSize)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -52,11 +174,15 @@ func syncWifiService(root string, enable bool) error {
 			// it holds nothing to keep: set it
 			// aside so the system writes its defaults again, instead of
 			// failing this refresh on every boot.
-			if renameErr := os.Rename(path, path+".corrupt"); renameErr != nil {
+			backup, pickErr := wifiPickCorruptNameAt(dirfd, base)
+			if pickErr != nil {
 				return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
 			}
-			fmt.Fprintf(os.Stderr, "fwprep: %s was zero-filled; kept as %s.corrupt\n",
-				scPrefsRelPath, filepath.Base(scPrefsRelPath))
+			if renameErr := unix.Renameat(dirfd, base, dirfd, backup); renameErr != nil {
+				return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
+			}
+			fmt.Fprintf(os.Stderr, "fwprep: %s was zero-filled; kept as %s\n",
+				scPrefsRelPath, backup)
 			return nil
 		}
 		return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
@@ -208,11 +334,7 @@ func syncWifiService(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", scPrefsRelPath, err)
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomicMode(path, out, st.Mode().Perm())
+	return wifiWriteAtomicAt(dirfd, base, out, perm)
 }
 
 // primaryServiceProxies returns the Proxies dictionary of the first real en0

@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import android.app.ActivityManager;
+import android.app.AppOpsManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -21,6 +23,7 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.SystemClock;
+import android.provider.Settings;
 
 import java.io.EOFException;
 import java.io.File;
@@ -696,7 +699,7 @@ final class WifiLink {
             if (wm != null) {
                 try {
                     raw = wm.getScanResults();
-                    scanGate.onAllowed();
+                    if (raw != null && !raw.isEmpty()) scanGate.onAllowed();
                 } catch (SecurityException ignored) {
                     scanGate.onDenied(SystemClock.elapsedRealtime());
                     raw = null;
@@ -815,18 +818,68 @@ final class WifiLink {
     }
 
     private boolean canAttemptScan() {
-        return scanGate.canQuery(allowDisplayIdentity(), SystemClock.elapsedRealtime());
+        return scanGate.canQuery(allowPlatformScan(), SystemClock.elapsedRealtime());
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean isLocationEnabled() {
+        if (Build.VERSION.SDK_INT >= 28) {
+            android.location.LocationManager manager = app.getSystemService(android.location.LocationManager.class);
+            return manager != null && manager.isLocationEnabled();
+        }
+        return Settings.Secure.getInt(
+                app.getContentResolver(),
+                Settings.Secure.LOCATION_MODE,
+                Settings.Secure.LOCATION_MODE_OFF)
+                != Settings.Secure.LOCATION_MODE_OFF;
     }
 
     private boolean allowDisplayIdentity() {
         try {
-            android.location.LocationManager manager = app.getSystemService(android.location.LocationManager.class);
-            return manager != null && manager.isLocationEnabled()
+            return isLocationEnabled()
                     && app.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
                     == android.content.pm.PackageManager.PERMISSION_GRANTED;
         } catch (RuntimeException unavailable) {
             return false;
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean allowPlatformScan() {
+        if (!allowDisplayIdentity()) return false;
+        try {
+            AppOpsManager ops = app.getSystemService(AppOpsManager.class);
+            if (ops != null) {
+                String op = AppOpsManager.OPSTR_FINE_LOCATION;
+                int uid = android.os.Process.myUid();
+                String pkg = app.getPackageName();
+                int mode = Build.VERSION.SDK_INT >= 29
+                        ? ops.unsafeCheckOpNoThrow(op, uid, pkg)
+                        : ops.checkOpNoThrow(op, uid, pkg);
+                if (mode == AppOpsManager.MODE_IGNORED || mode == AppOpsManager.MODE_ERRORED) {
+                    return false;
+                }
+                if (mode == AppOpsManager.MODE_FOREGROUND && !isForegroundForLocation()) {
+                    return false;
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 29
+                    && app.checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    && !isForegroundForLocation()) {
+                return false;
+            }
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean isForegroundForLocation() {
+        ActivityManager.RunningAppProcessInfo info = new ActivityManager.RunningAppProcessInfo();
+        ActivityManager.getMyMemoryState(info);
+        return info.importance > 0
+                && info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
     }
 
     // Permission may have changed since a capabilities callback or between

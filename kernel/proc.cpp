@@ -85,7 +85,7 @@ namespace d = idroid::darwin;
 enum : uint32_t { kIdle, kStarting, kStarted };
 std::atomic<uint32_t> g_reaper{kIdle};
 
-pid_t fork_guest() {
+pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   mig::before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
@@ -98,6 +98,23 @@ pid_t fork_guest() {
   trap::necp_before_fork();
   // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
+  sysv_shm::before_fork();
+  if (inherit_shm_child_pid > 0 && !sysv_shm::inherit_locked(self_pid(), inherit_shm_child_pid)) {
+    sysv_shm::after_fork(false);
+    iosurface::after_fork(false);
+    trap::necp_after_fork();
+    fileport::after_fork(false);
+    hostlink::wifi_after_fork(false);
+    wifi::after_fork(false);
+    hostlink::torch_after_fork(false);
+    torch::after_fork(false);
+    hostlink::volume_after_fork(false);
+    hostlink::battery_after_fork(false);
+    battery::after_fork(false);
+    mig::after_fork(false);
+    errno = ENOMEM;
+    return -1;
+  }
   gpu::before_fork();
   trap::codesign_before_fork();
   trap::open_before_fork();
@@ -130,6 +147,8 @@ pid_t fork_guest() {
     g_reaper.store(kIdle, std::memory_order_relaxed);
   }
   gpu::after_fork(child == 0);
+  if (child < 0 && inherit_shm_child_pid > 0) sysv_shm::release(inherit_shm_child_pid);
+  sysv_shm::after_fork(child == 0);
   iosurface::after_fork(child == 0);
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
@@ -2949,6 +2968,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
+    sysv_shm::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
@@ -3122,14 +3142,9 @@ trap::Sys fork() {
     fork_wakes.bump();
   }
   fork_wakes.send();
-  if (!sysv_shm::inherit(self_pid(), pid)) {
-    discard_child(pslot, slot, pid);
-    return trap::Sys::fail(d::ENOMEM_);
-  }
-  pid_t host = fork_guest();
+  pid_t host = fork_guest(pid);
   if (host < 0) {
     int e = errno;
-    sysv_shm::release(pid);
     discard_child(pslot, slot, pid);
     return trap::Sys::fail(d::err(e));
   }
@@ -3155,6 +3170,7 @@ trap::Sys fork() {
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  sysv_shm::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   iosurface::finish_fork_cleanup();
@@ -3177,6 +3193,7 @@ static void prepare_exec_replace() {
   kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  sysv_shm::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   trap::close_exec_pipes();

@@ -8,12 +8,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <ctime>
+#include <new>
 
 #include "darwin.h"
+#include "lock.h"
+#include "memobj.h"
+#include "open_guard.h"
 #include "path.h"
 #include "proc.h"
 #include "shm.h"
@@ -76,6 +81,9 @@ struct Table {
   Attachment attaches[kAttaches];
 };
 Table* table;
+// Process-local lock serializing attach/detach with fork inheritance (lock order:
+// g_local_lock -> table->lock -> trap::g_open_lock -> vm).
+Lock g_local_lock;
 
 int slot_of(const Seg& s) {
   return static_cast<int>(&s - table->segs);
@@ -134,7 +142,16 @@ void release_locked(int32_t pid) {
 
 void init() { table = shm::make<Table>(); }
 
-bool inherit(int32_t parent_pid, int32_t child_pid) {
+void before_fork() { g_local_lock.lock(); }
+
+void after_fork(bool child) {
+  if (child) new (&g_local_lock) Lock();
+  else g_local_lock.unlock();
+}
+
+void reset_after_fork() { new (&g_local_lock) Lock(); }
+
+bool inherit_locked(int32_t parent_pid, int32_t child_pid) {
   if (!table || parent_pid <= 0 || child_pid <= 0) return true;
   shm::Hold h(table->lock);
   for (int i = 0; i < kAttaches; ++i) {
@@ -160,6 +177,11 @@ bool inherit(int32_t parent_pid, int32_t child_pid) {
     ++s->info.nattch;
   }
   return true;
+}
+
+bool inherit(int32_t parent_pid, int32_t child_pid) {
+  Hold local(g_local_lock);
+  return inherit_locked(parent_pid, child_pid);
 }
 
 void release(int32_t pid) {
@@ -195,20 +217,25 @@ Sys get(int32_t key, uint64_t size, int flags) {
   if (!seq) seq = 1;
   char hp[path::kMax];
   if (!backing_path(slot_of(*empty), seq, hp, sizeof hp)) return Sys::fail(d::ENAMETOOLONG_);
-  mkdir(path::shm_dir(), 0777);
-  int fd = open(hp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0 && errno == EEXIST) {
-    unlink(hp);
-    fd = open(hp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  }
-  if (fd < 0) return Sys::fail(d::err(errno));
-  if (ftruncate(fd, static_cast<off_t>(map_len)) != 0) {
-    int e = errno;
+  {
+    Hold open_guard(trap::g_open_lock);
+    if (mkdir(path::shm_dir(), 0777) == 0) chmod(path::shm_dir(), 0777);
+    int fd = open(hp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0 && errno == EEXIST) {
+      unlink(hp);
+      fd = open(hp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    }
+    if (fd < 0) return Sys::fail(d::err(errno));
+    // Guest umask applies to the host process; ensure backing files stay owner-rw
+    // regardless of umask so shmflg governs SysV access checks.
+    if (fchmod(fd, 0600) != 0 || ftruncate(fd, static_cast<off_t>(map_len)) != 0) {
+      int e = errno;
+      close(fd);
+      unlink(hp);
+      return Sys::fail(d::err(e));
+    }
     close(fd);
-    unlink(hp);
-    return Sys::fail(d::err(e));
   }
-  close(fd);
 
   empty->active = true;
   empty->removed = false;
@@ -233,6 +260,7 @@ Sys attach(int id, uint64_t shmaddr, int flags) {
   const bool rnd = (flags & kShmRnd) != 0;
   const int prot = rdonly ? PROT_READ : (PROT_READ | PROT_WRITE);
 
+  Hold local(g_local_lock);
   int fd = -1;
   uint64_t map_len = 0;
   Attachment* att = nullptr;
@@ -253,7 +281,11 @@ Sys attach(int id, uint64_t shmaddr, int flags) {
     if (!att) return Sys::fail(d::EMFILE_);
     char hp[path::kMax];
     if (!backing_path(slot_of(*seg), seg->info.seq, hp, sizeof hp)) return Sys::fail(d::ENAMETOOLONG_);
-    fd = open(hp, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+    {
+      Hold open_guard(trap::g_open_lock);
+      fd = open(hp, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+      if (fd >= 0) trap::g_pending_opens.push_back(fd);
+    }
     if (fd < 0) return Sys::fail(d::err(errno));
     map_len = seg->map_len;
     // Pin the segment while table->lock is released for vm/mmap calls.
@@ -280,9 +312,15 @@ Sys attach(int id, uint64_t shmaddr, int flags) {
       fail_err = d::err(errno);
       vm::release(addr, map_len);
       addr = 0;
+    } else {
+      memobj::bump_maps_gen(addr, addr + map_len);
     }
   }
-  close(fd);
+  {
+    Hold open_guard(trap::g_open_lock);
+    std::erase(trap::g_pending_opens, fd);
+    close(fd);
+  }
 
   shm::Hold h(table->lock);
   if (fail_err) {
@@ -300,6 +338,7 @@ Sys attach(int id, uint64_t shmaddr, int flags) {
 Sys detach(uint64_t addr) {
   if (!addr) return Sys::fail(d::EINVAL_);
   const int32_t pid = proc::self_pid();
+  Hold local(g_local_lock);
   uint64_t map_len = 0;
   {
     shm::Hold h(table->lock);

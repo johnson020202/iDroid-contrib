@@ -6,16 +6,21 @@
 // deferred removal on IPC_RMID while attached, IPC_STAT/IPC_SET, EFAULT, and seq rotation.
 //   scripts/test-host.sh
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/memobj.h"
+#include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
@@ -268,6 +273,112 @@ static void check_attach_fork_and_deferred_rmid() {
   check(!sv::control(id2, 0, 0).err, "remove second segment");
 }
 
+static void check_umask_independence() {
+  mode_t old_mask = umask(0777);
+  auto r = sv::get(0, 4096, 01600);
+  check(!r.err, "shmget succeeds under umask 0777");
+  int id = static_cast<int>(r.v0);
+  auto a = sv::attach(id, 0, 0);
+  check(!a.err && a.v0 != 0, "shmat succeeds read-write under umask 0777");
+  if (!a.err && a.v0) {
+    auto* words = reinterpret_cast<volatile uint32_t*>(a.v0);
+    words[0] = 0xCAFEBABEu;
+    check(words[0] == 0xCAFEBABEu, "read/write works in segment created under umask 0777");
+    check(!sv::detach(a.v0).err, "detach segment created under umask 0777");
+  }
+  umask(old_mask);
+  check(!sv::control(id, 0, 0).err, "remove segment created under umask 0777");
+}
+
+static void check_maps_gen_and_pending_opens() {
+  check(trap::g_pending_opens.empty(), "g_pending_opens empty before shmget");
+  auto r = sv::get(0, 4096, 01600);
+  check(!r.err && trap::g_pending_opens.empty(), "g_pending_opens empty after shmget");
+  int id = static_cast<int>(r.v0);
+
+  const uint64_t gen_before = memobj::g_maps_gen.load(std::memory_order_acquire);
+  auto a = sv::attach(id, 0, 0);
+  check(!a.err && a.v0 != 0, "shmat for maps_gen check");
+  const uint64_t gen_after = memobj::g_maps_gen.load(std::memory_order_acquire);
+  check(gen_after > gen_before, "shmat advances memobj::g_maps_gen");
+  const auto& change = memobj::g_maps_changes[gen_after % memobj::kMapsChanges];
+  check(change.gen.load(std::memory_order_acquire) == gen_after &&
+            change.lo.load(std::memory_order_relaxed) == a.v0 &&
+            change.hi.load(std::memory_order_relaxed) == a.v0 + vm::kPage,
+        "shmat records exact [addr, addr + map_len) in g_maps_changes");
+  check(trap::g_pending_opens.empty(), "g_pending_opens empty after shmat");
+
+  // Occupied-address failure must also release the temporary pending descriptor.
+  check(sv::attach(id, a.v0, 0).err == d::EINVAL_ && trap::g_pending_opens.empty(),
+        "failed shmat clears g_pending_opens");
+  check(!sv::detach(a.v0).err, "detach segment after maps_gen check");
+  check(!sv::control(id, 0, 0).err, "remove segment after maps_gen check");
+}
+
+static void check_concurrent_fork_sync() {
+  auto rm = sv::get(0, 4096, 01600);
+  auto rw = sv::get(0, 4096, 01600);
+  check(!rm.err && !rw.err, "create segments for concurrent fork sync test");
+  const int main_id = static_cast<int>(rm.v0);
+  const int work_id = static_cast<int>(rw.v0);
+  auto am = sv::attach(main_id, 0, 0);
+  check(!am.err && am.v0 != 0, "attach main segment before concurrent fork");
+  const uint64_t main_addr = am.v0;
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> worker_ok{true};
+  std::thread worker([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      auto aw = sv::attach(work_id, 0, 0);
+      if (aw.err || !aw.v0) {
+        worker_ok.store(false, std::memory_order_relaxed);
+        break;
+      }
+      if (sv::detach(aw.v0).err) {
+        worker_ok.store(false, std::memory_order_relaxed);
+        break;
+      }
+    }
+  });
+
+  bool forks_ok = true;
+  for (int i = 0; i < 20; ++i) {
+    const int32_t child_guest_pid = 300 + i;
+    sv::before_fork();
+    const bool inh = sv::inherit_locked(g_pid, child_guest_pid);
+    pid_t child = fork();
+    if (child == 0) {
+      shm::reset_after_fork();
+      sv::after_fork(true);
+      g_pid = child_guest_pid;
+      if (!inh) _exit(2);
+      if (sv::detach(main_addr).err) _exit(3);
+      sv::release(child_guest_pid);
+      _exit(0);
+    }
+    if (child < 0) sv::release(child_guest_pid);
+    sv::after_fork(false);
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+      forks_ok = false;
+      break;
+    }
+  }
+  stop.store(true, std::memory_order_relaxed);
+  worker.join();
+  check(worker_ok.load(std::memory_order_relaxed), "concurrent attach/detach worker succeeded");
+  check(forks_ok, "concurrent forks inherited consistent shm attachment tables");
+  check(!sv::detach(main_addr).err, "parent detaches main segment after concurrent forks");
+
+  ShmInfo stm{}, stw{};
+  check(!sv::control(main_id, 2, reinterpret_cast<uint64_t>(&stm)).err && stm.nattch == 0 &&
+            !sv::control(work_id, 2, reinterpret_cast<uint64_t>(&stw)).err && stw.nattch == 0,
+        "both segments have nattch == 0 after concurrent forks");
+  check(!sv::control(main_id, 0, 0).err && !sv::control(work_id, 0, 0).err,
+        "remove concurrent fork sync segments");
+}
+
 int main() {
   const char* base = getenv("TMPDIR");
   if (!base || !base[0]) base = access("/tmp", W_OK | X_OK) == 0 ? "/tmp" : "/data/local/tmp";
@@ -291,6 +402,9 @@ int main() {
   check_private_and_rmid();
   check_keyed_perms_and_errors();
   check_attach_fork_and_deferred_rmid();
+  check_umask_independence();
+  check_maps_gen_and_pending_opens();
+  check_concurrent_fork_sync();
 
   munmap(arena, kArenaBytes);
   check(rmdir(g_shm_dir) == 0, "all backing files removed on IPC_RMID");

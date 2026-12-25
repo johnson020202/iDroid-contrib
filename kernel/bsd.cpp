@@ -433,7 +433,6 @@ Sys open_microphone(int dflags, bool demand) {
 }
 
 // Guard private reply sockets and video fences across guest fork, close, dup and exec.
-std::vector<int> g_pending_opens;
 unsigned g_opening;
 
 struct LockedOpen {

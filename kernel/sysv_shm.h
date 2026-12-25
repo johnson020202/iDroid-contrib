@@ -7,6 +7,10 @@
 
 namespace idroid::sysv_shm {
 void init();
+void before_fork();
+void after_fork(bool child);
+void reset_after_fork();
+bool inherit_locked(int32_t parent_pid, int32_t child_pid);
 bool inherit(int32_t parent_pid, int32_t child_pid);
 void release(int32_t pid);
 trap::Sys get(int32_t key, uint64_t size, int flags);

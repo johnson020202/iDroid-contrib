@@ -694,6 +694,13 @@ int main() {
     check(darwin::set_guest_acl(acl, -1, true, nullptr, 0) == 0 &&
               darwin::get_guest_acl(acl, -1, true, back, sizeof back) == 0,
           "removing the ACL leaves none");
+    uint8_t noacl[darwin::kFilesecHeader] = {};
+    const uint32_t none = darwin::kFilesecNoAcl;
+    memcpy(noacl, &magic, 4);
+    memcpy(noacl + 36, &none, 4);
+    check(darwin::set_guest_acl(acl, -1, true, noacl, sizeof noacl) == 0 &&
+              darwin::get_guest_acl(acl, -1, true, back, sizeof back) == 0,
+          "get_guest_acl treats kFilesecNoAcl as absent");
     darwin::g_macos_ssv = true;
     check(darwin::set_guest_acl(sealed, -1, true, filesec, whole) == darwin::EROFS_,
           "ACL refused on the sealed System volume");

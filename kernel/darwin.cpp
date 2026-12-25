@@ -424,12 +424,12 @@ ssize_t get_guest_acl(const char* host_path, int fd, bool follow, void* data, si
   } else {
     n = follow ? getxattr(host_path, kAclAttr, data, cap) : lgetxattr(host_path, kAclAttr, data, cap);
   }
-  if (n < 0) return 0;
+  if (n < static_cast<ssize_t>(kFilesecHeader)) return 0;
   uint32_t magic, count;
   memcpy(&magic, data, 4);
   memcpy(&count, static_cast<const uint8_t*>(data) + 36, 4);
   const size_t whole = filesec_size(magic, count);
-  if (!whole || whole > cap || static_cast<size_t>(n) != whole) return 0;
+  if (!whole || count == kFilesecNoAcl || whole > cap || static_cast<size_t>(n) != whole) return 0;
   return n;
 }
 

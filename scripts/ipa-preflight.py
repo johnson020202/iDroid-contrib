@@ -171,6 +171,20 @@ def check_raw_member_names(archive):
                 fail("truncated ZIP central directory filename")
             if b"\x00" in raw_name:
                 fail("invalid app member path")
+            raw_extra = fp.read(extra_len)
+            if len(raw_extra) != extra_len:
+                fail("truncated ZIP central directory extra field")
+            pos = 0
+            while pos + 4 <= len(raw_extra):
+                tp, ln = struct.unpack_from("<HH", raw_extra, pos)
+                pos += 4
+                if pos + ln > len(raw_extra):
+                    fail("invalid ZIP central directory extra field")
+                if tp == 0x7075 and ln >= 5:
+                    body = raw_extra[pos:pos + ln]
+                    if body[0] == 1 and b"\x00" in body[5:]:
+                        fail("invalid app member path")
+                pos += ln
             offset += 46 + fname_len + extra_len + comment_len
 
             fp.seek(entry.header_offset)

@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -336,7 +338,11 @@ func TestPackageJobsAndTweakDaemonsConfineRootAndSkipFIFOs(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(jobs, "fifo.plist"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(jobs, "huge.plist"), make([]byte, packageJobMaxSize+1), 0o644); err != nil {
+	hugePayload := strings.Repeat("a", packageJobMaxSize+1)
+	if err := writePlist(filepath.Join(jobs, "huge.plist"), map[string]any{
+		"Label":   "org.example.huge",
+		"Program": "/var/jb/bin/" + hugePayload,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := syncPackageJobs(root, true); err != nil {
@@ -471,6 +477,68 @@ func TestPackageJobsAndTweakDaemonsConfineRootAndSkipFIFOs(t *testing.T) {
 	}
 	if err := syncTweakDaemons(symCacheRoot, false); err == nil {
 		t.Fatal("symlinked System/Library/Caches/idroid was accepted")
+	}
+
+	// Valid filter beside a dangling dylib symlink must not qualify for injection.
+	danglingRoot := t.TempDir()
+	danglingTweaks := filepath.Join(danglingRoot, "private/var/jb/usr/lib/TweakInject")
+	if err := os.MkdirAll(danglingTweaks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(danglingTweaks, "Dangling.plist"), []byte(`{ Filter = { Executables = ( danglingd ); }; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(danglingTweaks, "missing.dylib"), filepath.Join(danglingTweaks, "Dangling.dylib")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTweakDaemons(danglingRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(danglingRoot, tweakDaemonsPath)); !os.IsNotExist(err) {
+		t.Fatalf("dangling dylib symlink qualified tweak-daemons: %v", err)
+	}
+
+	// Oversized regular tweak-daemons cache must be replaced (when enabled) or removed (when disabled / empty).
+	bigCacheRoot := t.TempDir()
+	bigList := filepath.Join(bigCacheRoot, tweakDaemonsPath)
+	bigTweaks := filepath.Join(bigCacheRoot, "private/var/jb/usr/lib/TweakInject")
+	for _, d := range []string{filepath.Dir(bigList), bigTweaks} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(bigList, bytes.Repeat([]byte("stale\n"), packageJobMaxSize/6+10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTweakDaemons(bigCacheRoot, false); err != nil {
+		t.Fatalf("disable sync with oversized cache failed: %v", err)
+	}
+	if _, err := os.Stat(bigList); !os.IsNotExist(err) {
+		t.Fatalf("oversized cache was not removed when disabled: %v", err)
+	}
+	if err := os.WriteFile(bigList, bytes.Repeat([]byte("stale\n"), packageJobMaxSize/6+10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTweakDaemons(bigCacheRoot, true); err != nil {
+		t.Fatalf("enable sync (no tweaks) with oversized cache failed: %v", err)
+	}
+	if _, err := os.Stat(bigList); !os.IsNotExist(err) {
+		t.Fatalf("oversized cache was not removed with no tweaks: %v", err)
+	}
+	if err := os.WriteFile(bigList, bytes.Repeat([]byte("stale\n"), packageJobMaxSize/6+10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bigTweaks, "Valid.plist"), []byte(`{ Filter = { Executables = ( validd ); }; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bigTweaks, "Valid.dylib"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTweakDaemons(bigCacheRoot, true); err != nil {
+		t.Fatalf("enable sync with oversized cache failed: %v", err)
+	}
+	if got, err := os.ReadFile(bigList); err != nil || string(got) != "validd\n" {
+		t.Fatalf("oversized cache not replaced: %q, %v", got, err)
 	}
 }
 

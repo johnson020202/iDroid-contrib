@@ -345,7 +345,7 @@ func tweakDaemons(root string) []string {
 				continue
 			}
 			var st unix.Stat_t
-			if err := unix.Fstatat(int(dirFile.Fd()), name+".dylib", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if err := unix.Fstatat(int(dirFile.Fd()), name+".dylib", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 				continue
 			}
 			raw, err := readRegularAt(int(dirFile.Fd()), e.Name(), packageJobMaxSize)
@@ -396,6 +396,7 @@ func syncTweakDaemons(root string, enable bool) error {
 	}
 	var have []byte
 	exists := false
+	oversized := false
 	dirRel := filepath.ToSlash(filepath.Dir(tweakDaemonsPath))
 	base := filepath.Base(tweakDaemonsPath)
 	cacheFD, err := openNoFollowDir(root, dirRel)
@@ -408,11 +409,14 @@ func syncTweakDaemons(root string, enable bool) error {
 		unix.Close(cacheFD)
 		if err == nil {
 			exists = true
+		} else if errors.Is(err, errFileTooLarge) {
+			exists = true
+			oversized = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	if bytes.Equal(have, want) && exists == (want != nil) {
+	if !oversized && bytes.Equal(have, want) && exists == (want != nil) {
 		return nil
 	}
 	if want == nil {

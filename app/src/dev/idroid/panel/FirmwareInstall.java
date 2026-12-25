@@ -133,9 +133,9 @@ final class FirmwareInstall {
                     progress.accept(line);
                     status.step = progress.step;
                     status.done = progress.done;
+                    lastError = progress.lastError;
                 }
             }
-            lastError = progress.lastError;
             boolean finished = progress.finished;
             int exit = process.waitFor();
             if (stopped) {

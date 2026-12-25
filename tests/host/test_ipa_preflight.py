@@ -393,6 +393,61 @@ class Staging(Installer):
                 self.assertIn("invalid Mach-O file type for the app executable", result.stderr)
                 self.assertFalse((out / "Payload").exists())
 
+    def test_nul_member_path_is_rejected(self):
+        root = "Payload/Demo.app/"
+        for where in ("central", "local", "both"):
+            with self.subTest(where=where):
+                self.write_ipa([(root + "badXname", b"data")])
+                raw = bytearray(self.ipa.read_bytes())
+                first = raw.find(b"badXname")
+                second = raw.find(b"badXname", first + 1)
+                self.assertNotEqual(first, -1)
+                self.assertNotEqual(second, -1)
+                if where in ("local", "both"):
+                    raw[first:first + 8] = b"bad\x00name"
+                if where in ("central", "both"):
+                    raw[second:second + 8] = b"bad\x00name"
+                self.ipa.write_bytes(raw)
+                result = self.preflight()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("invalid app member path", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_nul_symlink_target_is_skipped(self):
+        root = "Payload/Demo.app/"
+        self.write_ipa([(self.link(root + "Resources/nul"), b"ok\x00bad")])
+        result = self.preflight("--extract", self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / root / "Resources/nul").exists())
+
+    def test_bounded_read_and_cleanup_on_extract_error(self):
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("ipa_preflight", INSTALL.parent / "ipa-preflight.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class FakeArchive:
+            def open(self, info):
+                return io.BytesIO(b"x" * 64)
+
+        fake_info = zipfile.ZipInfo("Payload/Demo.app/link")
+        fake_info.file_size = 4  # Lies about uncompressed length.
+        self.assertIsNone(mod.read_bounded(FakeArchive(), fake_info, 16))
+        fake_info.file_size = 32
+        self.assertIsNone(mod.read_bounded(FakeArchive(), fake_info, 16))
+        self.assertEqual(len(mod.read_bounded(FakeArchive(), fake_info, 64)), 64)
+
+        self.write_ipa()
+        out = self.root / "cleanup"
+        out.mkdir()
+        with zipfile.ZipFile(self.ipa) as archive, mock.patch.object(mod.shutil, "copyfileobj", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                mod.preflight(archive, str(out))
+        self.assertFalse((out / "Payload").exists())
+
 
 class Preflight(unittest.TestCase):
     def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",), prefix=""):

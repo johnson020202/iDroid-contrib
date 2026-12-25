@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // buildMinimalSQLiteWAL returns a synthetic SQLite WAL containing a 32-byte WAL
@@ -384,5 +386,156 @@ func TestQuarantineZeroedContainerDBsContinuesAfterError(t *testing.T) {
 	}
 	if _, statErr := os.Stat(zeroDB + ".corrupt"); statErr != nil {
 		t.Fatalf("zero-filled DB backup missing: %v", statErr)
+	}
+}
+
+func TestQuarantineSkipsInRootSymlinkDirAndFIFOsWithoutBlocking(t *testing.T) {
+	root := t.TempDir()
+	mobileDir := filepath.Join(root, "private/var/mobile/Library/MobileContainerManager")
+	sysParent := filepath.Join(root, "private/var/containers/Library")
+	inRootOther := filepath.Join(sysParent, "OtherContainerManager")
+	rootParent := filepath.Join(root, "private/var/root/Library")
+	for _, d := range []string{mobileDir, sysParent, inRootOther, rootParent} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// FIFO as main DB and FIFO as -wal sidecar must not block and must preserve the DB.
+	fifoDB := filepath.Join(mobileDir, "fifo.sqlite3")
+	if err := unix.Mkfifo(fifoDB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	guardedDB := filepath.Join(mobileDir, "guarded.sqlite3")
+	if err := os.WriteFile(guardedDB, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(guardedDB+"-wal", 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked directory pointing at another in-root directory outside
+	// containerManagerDBDirs must not be traversed.
+	inRootDB := filepath.Join(inRootOther, "references.sqlite3")
+	if err := os.WriteFile(inRootDB, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("OtherContainerManager", filepath.Join(sysParent, "MobileContainerManager")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked intermediate parent directory must not be followed.
+	outsideParent := t.TempDir()
+	outsideMCM := filepath.Join(outsideParent, "MobileContainerManager")
+	if err := os.MkdirAll(outsideMCM, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideDB := filepath.Join(outsideMCM, "references.sqlite3")
+	if err := os.WriteFile(outsideDB, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(rootParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideParent, rootParent); err != nil {
+		t.Fatal(err)
+	}
+	// FIFO in place of a directory component must be skipped without blocking.
+	dbDirParent := filepath.Join(root, "private/var/db")
+	if err := os.MkdirAll(dbDirParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(dbDirParent, "MobileContainerManager"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also test a symlinked DB file pointing at a FIFO and a relative symlink to a regular zero file.
+	linkedFifo := filepath.Join(mobileDir, "linked_fifo.sqlite3")
+	if err := os.Symlink(fifoDB, linkedFifo); err != nil {
+		t.Fatal(err)
+	}
+	realZero := filepath.Join(mobileDir, "real_zero.bin")
+	if err := os.WriteFile(realZero, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkedZero := filepath.Join(mobileDir, "linked_zero.sqlite3")
+	if err := os.Symlink("real_zero.bin", linkedZero); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing guest root returns nil cleanly.
+	if err := quarantineZeroedContainerDBs(filepath.Join(root, "missing-root")); err != nil {
+		t.Fatalf("missing root returned error: %v", err)
+	}
+	// FIFO at guest root itself fails immediately without blocking.
+	rootFifo := filepath.Join(t.TempDir(), "root-fifo")
+	if err := unix.Mkfifo(rootFifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := quarantineZeroedContainerDBs(rootFifo); err == nil {
+		t.Fatalf("expected error when guest root is a FIFO")
+	}
+
+	if err := quarantineZeroedContainerDBs(root); err != nil {
+		t.Fatalf("quarantineZeroedContainerDBs failed: %v", err)
+	}
+	if info, err := os.Lstat(fifoDB); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO DB altered: %v", err)
+	}
+	if _, err := os.Lstat(linkedFifo); err != nil {
+		t.Fatalf("symlinked FIFO DB altered: %v", err)
+	}
+	if info, err := os.Lstat(linkedZero); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("relative symlinked DB altered: %v", err)
+	}
+	if _, err := os.Lstat(inRootDB); err != nil {
+		t.Fatalf("DB in separate in-root directory was traversed via symlink: %v", err)
+	}
+	if _, err := os.Lstat(inRootDB + ".corrupt"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected backup created via in-root directory symlink: %v", err)
+	}
+	if _, err := os.Lstat(guardedDB); err != nil {
+		t.Fatalf("zeroed DB with FIFO -wal was moved instead of failing closed: %v", err)
+	}
+	if _, err := os.Lstat(outsideDB); err != nil {
+		t.Fatalf("outside DB was altered: %v", err)
+	}
+}
+
+func TestRestoreMovedSidecarsPreservesNewFile(t *testing.T) {
+	dir := t.TempDir()
+	sidecar := "references.sqlite3-shm"
+	backup := sidecar + ".corrupt"
+	if err := os.WriteFile(filepath.Join(dir, backup), []byte("old-backup"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, sidecar), []byte("new-live"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirfd, err := unix.Open(dir, containerDirOpenFlags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dirfd)
+
+	restoreMovedSidecars(dirfd, []string{sidecar}, ".corrupt")
+
+	if got, err := os.ReadFile(filepath.Join(dir, sidecar)); err != nil || string(got) != "new-live" {
+		t.Fatalf("rollback clobbered newly created sidecar: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, backup)); err != nil || string(got) != "old-backup" {
+		t.Fatalf("rollback lost moved backup when live path existed: %q, %v", got, err)
+	}
+
+	// When the live path is free, rollback moves the backup back cleanly.
+	if err := os.Remove(filepath.Join(dir, sidecar)); err != nil {
+		t.Fatal(err)
+	}
+	restoreMovedSidecars(dirfd, []string{sidecar}, ".corrupt")
+	if got, err := os.ReadFile(filepath.Join(dir, sidecar)); err != nil || string(got) != "old-backup" {
+		t.Fatalf("rollback failed to restore sidecar: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, backup)); !os.IsNotExist(err) {
+		t.Fatalf("backup left behind after successful rollback: %v", err)
 	}
 }

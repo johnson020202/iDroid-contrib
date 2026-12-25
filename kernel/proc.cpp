@@ -2546,6 +2546,23 @@ bool same_container(const char* a, const char* b) {
          strcmp(x, y) == 0;
 }
 
+// Whether a container token path names a process's own Data container (rather than a Bundle or
+// Shared/AppGroup/SystemGroup container looked up on another bundle's behalf).
+bool is_data_container_path(const char* path) {
+  char norm[sandbox::kMaxSubjectLen];
+  if (!sandbox::normalize_guest_path(path, norm, sizeof norm)) return false;
+  auto has_class_and_id = [&](const char* prefix, size_t plen) {
+    if (strncmp(norm, prefix, plen) != 0) return false;
+    const char* cls = norm + plen;
+    const char* slash = strchr(cls, '/');
+    return slash && slash > cls && slash[1] != '\0';
+  };
+  if (has_class_and_id("/private/var/mobile/Containers/Data/", 36)) return true;
+  if (has_class_and_id("/private/var/containers/Data/", 29)) return true;
+  char mac_root[sandbox::kMaxPathLen];
+  return sandbox::extract_app_container_root(norm, mac_root, sizeof mac_root);
+}
+
 }  // namespace
 
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
@@ -3323,12 +3340,16 @@ bool consume_container(const char* path) {
   if (p.pending_container[0] && strcmp(path, p.pending_container) == 0) {
     // A process keeps its own container. containermanagerd issues the same class of token for
     // another app's container it may use (Safari gets Passwords'): that is an extension only.
-    if (!p.container[0]) {
+    // Uncontainerized daemons with container-bypass / container-manager entitlements (such as
+    // idroid-installd looking up an app's containers via MobileContainerManager) and non-Data
+    // container paths (Bundle, Shared/AppGroup, SystemGroup) must not adopt the target as their
+    // own container, or Sandbox call 0x43 will tell their children a container is expected.
+    if (!p.container[0] && !p.sandbox_bypass && is_data_container_path(p.pending_container)) {
       snprintf(p.container, sizeof p.container, "%s", p.pending_container);
       p.has_container.store(true, std::memory_order_release);
     }
     // The token also confirms a container so far only guessed from the environment.
-    if (same_container(p.container, p.pending_container)) p.container_from_env = false;
+    if (p.container[0] && same_container(p.container, p.pending_container)) p.container_from_env = false;
     p.pending_container[0] = 0;
   }
   return !p.container[0] || same_container(p.container, path);

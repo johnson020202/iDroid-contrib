@@ -134,6 +134,44 @@ static void check_container_expected(int32_t pid, const char* container) {
   munmap(page, 4096);
 }
 
+static void check_non_own_container_tokens(int32_t pid, const char* app_data_container) {
+  uint64_t first = 7, second = 7;
+  uint64_t args[2] = {reinterpret_cast<uint64_t>(&first), reinterpret_cast<uint64_t>(&second)};
+  const uint64_t uargs = reinterpret_cast<uint64_t>(args);
+
+  // An uncontainerized daemon with container-bypass / container-manager entitlements (such as
+  // idroid-installd calling MobileContainerManager) must not adopt a looked-up app container
+  // as its own, or Sandbox call 0x43 tells its spawned children a container is expected.
+  proc::set_sandbox_bypass(true);
+  int64_t h_bypass = -1;
+  check(issue_and_consume_container(pid, app_data_container, &h_bypass) && h_bypass > 0,
+        "bypass daemon consumes container token for app data container");
+  first = second = 7;
+  check(!proc::has_container() && !proc::container_expected() &&
+            sandbox::container_expected(uargs) == 0 && first == 0 && second == 0,
+        "bypass daemon does not adopt app data container as its own");
+  check(sandbox::release_extension(h_bypass) == 0, "release bypass daemon container handle");
+  proc::set_sandbox_bypass(false);
+
+  // Non-Data container tokens (Bundle, Shared/AppGroup, bare parent directory) must not set an
+  // uncontainerized process's own container either.
+  static constexpr const char* kNonOwnPaths[] = {
+      "/private/var/containers/Bundle/Application/UUID-BUNDLE",
+      "/private/var/mobile/Containers/Shared/AppGroup/UUID-GROUP",
+      "/private/var/mobile/Containers/Data/Application",
+  };
+  for (const char* non_own : kNonOwnPaths) {
+    int64_t h = -1;
+    check(issue_and_consume_container(pid, non_own, &h) && h > 0,
+          "consume non-Data container token");
+    first = second = 7;
+    check(!proc::has_container() && !proc::container_expected() &&
+              sandbox::container_expected(uargs) == 0 && first == 0 && second == 0,
+          "non-Data container token does not set own container");
+    check(sandbox::release_extension(h) == 0, "release non-Data container handle");
+  }
+}
+
 int main() {
   static constexpr char kAppA[] = "/private/var/mobile/Containers/Data/Application/UUID-A";
   static constexpr char kAppB[] = "/private/var/mobile/Containers/Data/Application/UUID-B";
@@ -153,6 +191,7 @@ int main() {
 
   check(!proc::has_container(), "process starts without a container");
   check_container_expected(pid, kAppC);
+  check_non_own_container_tokens(pid, kAppA);
 
   // First container token assigns the process's own container.
   int64_t h_a = -1;
@@ -160,6 +199,12 @@ int main() {
         "issue and consume first container token (A)");
   check(proc::has_container() && proc::self_container(got, sizeof got) && strcmp(got, kAppA) == 0,
         "first container token sets own container to A");
+  uint64_t exp_first = 7, exp_second = 7;
+  uint64_t exp_args[2] = {reinterpret_cast<uint64_t>(&exp_first),
+                          reinterpret_cast<uint64_t>(&exp_second)};
+  check(sandbox::container_expected(reinterpret_cast<uint64_t>(exp_args)) == 0 &&
+            exp_first == 1 && exp_second == 0,
+        "first real app data container token marks a container as expected");
 
   // Check access policy as non-root mobile user (UID 501).
   check(proc::assume_identity(501, 501) == 0, "assume mobile identity (UID 501)");

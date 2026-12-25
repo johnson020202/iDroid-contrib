@@ -20,6 +20,7 @@ import (
 	"github.com/ulikunitz/xz"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -631,6 +632,28 @@ func readPrologue(r io.ReaderAt, size int64, symmetricKey []byte) (mainKey []byt
 	return mainKey, root, encRootHdr.ClusterHmac, offset, nil
 }
 
+func checkOutputWritable(out string) error {
+	existing, err := os.Lstat(out)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("decrypt: failed to inspect output path: %w", err)
+	}
+	if !existing.Mode().IsRegular() {
+		return fmt.Errorf("decrypt: output path is not a regular file")
+	}
+	// Preserve existing write-permission checks without truncating or following symlinks.
+	fd, err := unix.Open(out, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("decrypt: output path is not writable: %w", err)
+	}
+	return unix.Close(fd)
+}
+
 func decrypt(in, out string, symmetricKey []byte) (string, error) {
 	f, err := os.Open(in)
 	if err != nil {
@@ -648,15 +671,16 @@ func decrypt(in, out string, symmetricKey []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if existing, err := os.Lstat(out); err == nil {
-		if !existing.Mode().IsRegular() {
-			return "", fmt.Errorf("decrypt: output path is not a regular file")
-		}
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("decrypt: failed to inspect output path: %w", err)
+	if err := checkOutputWritable(out); err != nil {
+		return "", err
 	}
 
-	of, err := os.CreateTemp(filepath.Dir(out), ".aea-decrypt-*")
+	// Keep any symlink and parent-directory steps uncleaned so staging stays on the destination filesystem.
+	outDir, _ := filepath.Split(out)
+	if outDir == "" {
+		outDir = "."
+	}
+	of, err := os.CreateTemp(outDir, ".aea-decrypt-*")
 	if err != nil {
 		return "", fmt.Errorf("failed to create output file: %v", err)
 	}
@@ -687,10 +711,8 @@ func decrypt(in, out string, symmetricKey []byte) (string, error) {
 		return "", fmt.Errorf("failed to close output file: %w", err)
 	}
 	of = nil
-	if existing, err := os.Lstat(out); err == nil && !existing.Mode().IsRegular() {
-		return "", fmt.Errorf("decrypt: output path is not a regular file")
-	} else if err != nil && !os.IsNotExist(err) {
-		return "", fmt.Errorf("decrypt: failed to inspect output path: %w", err)
+	if err := checkOutputWritable(out); err != nil {
+		return "", err
 	}
 	if err := os.Rename(tmpName, out); err != nil {
 		return "", fmt.Errorf("failed to publish output file: %w", err)

@@ -279,6 +279,44 @@ func TestDecryptAtomicAndSymlinkSafe(t *testing.T) {
 		t.Fatal("expected directory input to fail")
 	}
 
+	// Preserve OS resolution of symlink/../name paths rather than cleaning lexically.
+	realParent := filepath.Join(dir, "real-parent")
+	realInner := filepath.Join(realParent, "inner")
+	if err := os.MkdirAll(realInner, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(dir, "dir-link")
+	if err := os.Symlink(realInner, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	indirectOut := dirLink + string(filepath.Separator) + ".." + string(filepath.Separator) + "indirect.bin"
+	if err := Decrypt(validIn, indirectOut, key); err != nil {
+		t.Fatalf("Decrypt through symlink/../ path: %v", err)
+	}
+	got, err = os.ReadFile(filepath.Join(realParent, "indirect.bin"))
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("indirect output mismatch: got %q (err=%v), want %q", got, err, plain)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "indirect.bin")); !os.IsNotExist(err) {
+		t.Fatalf("indirect output landed in lexical parent: err=%v", err)
+	}
+
+	// Refuse overwriting a read-only regular destination when running unprivileged.
+	if os.Geteuid() != 0 {
+		roOut := filepath.Join(dir, "readonly.bin")
+		if err := os.WriteFile(roOut, sentinel, 0444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(roOut, 0600) })
+		if err := Decrypt(validIn, roOut, key); err == nil {
+			t.Fatal("expected read-only destination to be refused")
+		}
+		got, err = os.ReadFile(roOut)
+		if err != nil || !bytes.Equal(got, sentinel) {
+			t.Fatalf("read-only destination modified: got %q (err=%v)", got, err)
+		}
+	}
+
 	// No temp files may remain after success or failure.
 	entries, err := os.ReadDir(dir)
 	if err != nil {

@@ -169,13 +169,50 @@ func TestGetPrivateKeyRejectsOversizedResponse(t *testing.T) {
 	}
 }
 
-func TestGetPrivateKey404WithOversizedBodyReturnsStatusError(t *testing.T) {
+func TestGetPrivateKeyOversizedResponseWithReadErrorDoesNotRetry(t *testing.T) {
 	var hits atomic.Int32
-	oversized := bytes.Repeat([]byte("E"), maxFCSKeyBytes+16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
+		w.Header().Set("Content-Length", "2097152")
+		w.WriteHeader(http.StatusOK)
+		w.Write(bytes.Repeat([]byte("A"), maxFCSKeyBytes+1))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				conn.Close()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	oldDelay := fcsRetryDelay
+	t.Cleanup(func() { fcsRetryDelay = oldDelay })
+	fcsRetryDelay = 0
+
+	md := Metadata{"com.apple.wkms.fcs-key-url": []byte(srv.URL)}
+	_, err := md.GetPrivateKey(nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("got err = %v, want oversized response error", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestGetPrivateKey404WithOversizedBodyReturnsStatusError(t *testing.T) {
+	var hits atomic.Int32
+	closed := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Length", "2097152")
 		w.WriteHeader(http.StatusNotFound)
-		w.Write(oversized)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+		close(closed)
 	}))
 	defer srv.Close()
 
@@ -188,6 +225,7 @@ func TestGetPrivateKey404WithOversizedBodyReturnsStatusError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("got err = %v, want HTTP 404 error", err)
 	}
+	<-closed
 	if hits.Load() != 1 {
 		t.Fatalf("hits = %d, want 1", hits.Load())
 	}
@@ -241,6 +279,19 @@ func TestReadMetadataValidation(t *testing.T) {
 		_, err := ReadMetadata(bytes.NewReader(data), int64(len(data)))
 		if err == nil || !strings.Contains(err.Error(), "duplicate key") {
 			t.Fatalf("got err = %v, want duplicate key error", err)
+		}
+	})
+
+	t.Run("bounds long duplicate key in error", func(t *testing.T) {
+		longKey := bytes.Repeat([]byte("k"), 1024)
+		entry := append(append([]byte(nil), longKey...), '\x00', 'v')
+		data := makeTestAEA(magic, entry, entry)
+		_, err := ReadMetadata(bytes.NewReader(data), int64(len(data)))
+		if err == nil || !strings.Contains(err.Error(), "duplicate key") || !strings.Contains(err.Error(), "1024 bytes") {
+			t.Fatalf("got err = %v, want bounded duplicate key error", err)
+		}
+		if len(err.Error()) > 200 {
+			t.Fatalf("duplicate key error too long (%d bytes): %s", len(err.Error()), err.Error())
 		}
 	})
 }

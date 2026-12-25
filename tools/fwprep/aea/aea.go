@@ -104,12 +104,12 @@ func fetchFCSKey(keyURL string) ([]byte, error) {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxFCSKeyBytes+1))
 		resp.Body.Close()
 		tr.CloseIdleConnections()
+		if len(body) > maxFCSKeyBytes {
+			return nil, fmt.Errorf("fcs-key response exceeds %d bytes", maxFCSKeyBytes)
+		}
 		if readErr != nil {
 			lastErr = fmt.Errorf("failed to read fcs-key URL: %w", readErr)
 			continue
-		}
-		if len(body) > maxFCSKeyBytes {
-			return nil, fmt.Errorf("fcs-key response exceeds %d bytes", maxFCSKeyBytes)
 		}
 		return body, nil
 	}
@@ -272,6 +272,10 @@ func ReadMetadata(source io.ReaderAt, size int64) (Metadata, error) {
 		}
 		key := string(k)
 		if _, exists := metadata[key]; exists {
+			const maxKeyPreview = 64
+			if len(key) > maxKeyPreview {
+				return nil, fmt.Errorf("invalid AEA metadata entry: duplicate key %q... (%d bytes)", key[:maxKeyPreview], len(key))
+			}
 			return nil, fmt.Errorf("invalid AEA metadata entry: duplicate key %q", key)
 		}
 		metadata[key] = v

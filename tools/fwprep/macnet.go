@@ -3,8 +3,12 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,7 +16,105 @@ import (
 	"strings"
 
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
+
+const (
+	macNetHostFileMaxSize = 64 << 10
+	macSCPrefsMaxSize     = 16 << 20
+)
+
+var (
+	errMacNetNotRegular = errors.New("not a regular file")
+	errMacNetTooLarge   = errors.New("file exceeds size limit")
+)
+
+func macNetOpenNoFollowDir(root, rel string) (int, error) {
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			unix.Close(fd)
+			return -1, fmt.Errorf("invalid path component %q", part)
+		}
+		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+func macNetReadRegularAt(dirfd int, name string, maxSize int64) ([]byte, os.FileMode, error) {
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, 0, errMacNetNotRegular
+	}
+	if maxSize > 0 && st.Size() > maxSize {
+		return nil, 0, errMacNetTooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if int64(len(raw)) > maxSize {
+		return nil, 0, errMacNetTooLarge
+	}
+	return raw, st.Mode().Perm(), nil
+}
+
+func macNetWriteAtomicAt(dirfd int, name string, data []byte, perm os.FileMode) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := "." + name + ".tmp." + hex.EncodeToString(rnd[:])
+	fd, err := unix.Openat(dirfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm))
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), tmp)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := unix.Renameat(dirfd, tmp, dirfd, name); err != nil {
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	return nil
+}
 
 const (
 	macSCPrefsRelPath = "Library/Preferences/SystemConfiguration/preferences.plist"
@@ -49,9 +151,17 @@ func defaultMacIPv4Source() net.IP {
 }
 
 func readMacIPv4(home string, ipv4Source func() net.IP) (*macIPv4, error) {
-	raw, err := os.ReadFile(filepath.Join(home, "network-v4"))
+	homeFD, err := macNetOpenNoFollowDir(home, "")
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer unix.Close(homeFD)
+	raw, _, err := macNetReadRegularAt(homeFD, "network-v4", macNetHostFileMaxSize)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, err
@@ -91,8 +201,8 @@ func readMacIPv4(home string, ipv4Source func() net.IP) (*macIPv4, error) {
 			}
 		}
 	}
-	dns, err := os.ReadFile(filepath.Join(home, "network-dns"))
-	if err != nil && !os.IsNotExist(err) {
+	dns, _, err := macNetReadRegularAt(homeFD, "network-dns", macNetHostFileMaxSize)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	if err == nil {
@@ -125,10 +235,19 @@ func syncMacEthernet(root string) error {
 }
 
 func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
-	path := filepath.Join(root, macSCPrefsRelPath)
-	raw, err := os.ReadFile(path)
+	dirRel := filepath.ToSlash(filepath.Dir(macSCPrefsRelPath))
+	base := filepath.Base(macSCPrefsRelPath)
+	dirfd, err := macNetOpenNoFollowDir(root, dirRel)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer unix.Close(dirfd)
+	raw, perm, err := macNetReadRegularAt(dirfd, base, macSCPrefsMaxSize)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -180,11 +299,7 @@ func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", macSCPrefsRelPath, err)
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomicMode(path, out, st.Mode().Perm())
+	return macNetWriteAtomicAt(dirfd, base, out, perm)
 }
 
 // syncMacDNS updates svc's DNS ServerAddresses only when the list is unconfigured or still

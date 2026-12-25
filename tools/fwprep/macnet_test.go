@@ -3,11 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -431,5 +433,120 @@ func TestReadMacIPv4SkipsMetadataOnlyBeforeDefault(t *testing.T) {
 	}
 	if got == nil || !got.addr.Equal(net.IPv4(192, 168, 1, 105)) {
 		t.Fatalf("metadata-only candidate displaced the published default: %#v", got)
+	}
+}
+
+func TestSyncMacEthernetConfinesRootAndRejectsUnsafeFiles(t *testing.T) {
+	outside := t.TempDir()
+	outsidePrefs := filepath.Join(outside, "preferences.plist")
+	validDoc := map[string]any{"NetworkServices": map[string]any{
+		"S1": map[string]any{
+			"Interface": map[string]any{"DeviceName": "en0", "Type": "Ethernet"},
+			"IPv4":      map[string]any{"ConfigMethod": "DHCP"},
+		},
+	}}
+	validRaw, err := plist.Marshal(validDoc, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsidePrefs, validRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked preferences.plist must be refused without touching outside file.
+	root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsidePrefs, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncMacEthernetWithSource(root, nil); err == nil {
+		t.Fatal("symlinked preferences.plist was accepted")
+	}
+	if got, err := os.ReadFile(outsidePrefs); err != nil || !bytes.Equal(got, validRaw) {
+		t.Fatalf("outside preferences.plist was modified: %v", err)
+	}
+
+	// FIFO preferences.plist must fail without blocking.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncMacEthernetWithSource(root, nil); err == nil {
+		t.Fatal("FIFO preferences.plist was accepted")
+	}
+
+	// Symlinked SystemConfiguration directory must be refused.
+	symRoot := filepath.Join(t.TempDir(), "root")
+	prefsDir := filepath.Join(symRoot, "Library/Preferences")
+	if err := os.MkdirAll(prefsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(prefsDir, "SystemConfiguration")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncMacEthernetWithSource(symRoot, nil); err == nil {
+		t.Fatal("symlinked SystemConfiguration directory was accepted")
+	}
+	if got, err := os.ReadFile(outsidePrefs); err != nil || !bytes.Equal(got, validRaw) {
+		t.Fatalf("outside preferences.plist changed via symlinked dir: %v", err)
+	}
+
+	// Symlinked, FIFO, and oversized network-v4 / network-dns must fail cleanly.
+	outsideV4 := filepath.Join(outside, "network-v4")
+	if err := os.WriteFile(outsideV4, testV4, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"network-v4", "network-dns"} {
+		t.Run("unsafe-"+name, func(t *testing.T) {
+			r, _ := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+			target := filepath.Join(filepath.Dir(r), name)
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideV4, target); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readMacIPv4(filepath.Dir(r), nil); err == nil {
+				t.Fatalf("symlinked %s was accepted", name)
+			}
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(target, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readMacIPv4(filepath.Dir(r), nil); err == nil {
+				t.Fatalf("FIFO %s was accepted", name)
+			}
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, make([]byte, macNetHostFileMaxSize+16), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readMacIPv4(filepath.Dir(r), nil); err == nil {
+				t.Fatalf("oversized %s was accepted", name)
+			}
+		})
+	}
+
+	// Permissions are preserved across atomic replacement regardless of umask.
+	permRoot, permPath := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, testV4)
+	if err := os.Chmod(permPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncMacEthernetWithSource(permRoot, nil); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(permPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o640 {
+		t.Fatalf("preferences.plist mode = %o, want 0640", st.Mode().Perm())
 	}
 }

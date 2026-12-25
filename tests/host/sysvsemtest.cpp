@@ -144,11 +144,38 @@ void test_get_and_permissions() {
   check(sv::control(id, 0, GetVal, 0).err == 0, "group member allowed GETVAL");
   check(sv::control(id, 0, SetVal, 1).err == d::EACCES_, "group member denied SETVAL");
   check(sv::control(id, 0, Remove, 0).err == d::EPERM_, "non-owner denied IPC_RMID");
+  Op wait_zero_nowait[1] = {{0, 0, kNowait}};
+  Op mixed_alter[2] = {{0, 0, 0}, {0, 1, 0}};
+  Op bad_alter[1] = {{99, 1, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(wait_zero_nowait), 1).err == 0,
+        "group member allowed read-only wait-for-zero when 0");
+  check(sv::operate(id, 0, 0).err == 0, "group member allowed empty semop");
+  check(sv::operate(id, reinterpret_cast<uint64_t>(mixed_alter), 2).err == d::EACCES_,
+        "group member denied altering batch");
+  check(sv::operate(id, reinterpret_cast<uint64_t>(bad_alter), 1).err == d::EACCES_,
+        "permission check precedes index bounds check");
 
   // Root bypasses mode checks.
   reset_identity(0, 0, 1);
   check(!sv::control(id, 0, SetVal, 5).err, "root allowed SETVAL");
   check(sv::control(id, 0, GetVal, 0).v0 == 5, "root GETVAL sees 5");
+
+  // Read-only caller sees EAGAIN (not EACCES) when wait-for-zero cannot proceed yet.
+  reset_identity(2000, 1000, 102);
+  check(sv::operate(id, reinterpret_cast<uint64_t>(wait_zero_nowait), 1).err == d::EAGAIN_,
+        "group member wait-for-zero returns EAGAIN when nonzero");
+
+  // Write-only set permits altering ops but denies wait-for-zero (needs SEM_R).
+  reset_identity(1000, 1000, 101);
+  auto wo = sv::get(0x200a, 1, kCreate | kExclusive | 0200);
+  check(!wo.err, "create write-only set");
+  int wo_id = static_cast<int>(wo.v0);
+  Op inc_one[1] = {{0, 1, 0}};
+  check(sv::operate(wo_id, reinterpret_cast<uint64_t>(wait_zero_nowait), 1).err == d::EACCES_,
+        "write-only set denies wait-for-zero");
+  check(sv::operate(wo_id, reinterpret_cast<uint64_t>(inc_one), 1).err == 0,
+        "write-only set allows altering op");
+  check(!sv::control(wo_id, 0, Remove, 0).err, "remove write-only set");
 
   // Clean up.
   reset_identity(1000, 1000, 101);
@@ -228,6 +255,11 @@ void test_operate_atomicity_and_undo() {
   Op bad_idx[1] = {{2, 1, 0}};
   check(sv::operate(id, reinterpret_cast<uint64_t>(bad_idx), 1).err == kBadIndex,
         "out-of-range op index returns EINVAL(27)");
+
+  // Earlier blocking op must not sleep before validating a later out-of-range index.
+  Op block_then_bad[2] = {{1, -1, 0}, {2, 0, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(block_then_bad), 2).err == kBadIndex,
+        "blocking op followed by bad index fails immediately");
 
   Op overflow[1] = {{0, 32767, 0}};
   check(sv::operate(id, reinterpret_cast<uint64_t>(overflow), 1).err == d::ERANGE_,

@@ -228,6 +228,11 @@ Sys operate(int id, uint64_t addr, int count) {
   if (count < 0 || count > kOps) return Sys::fail(kTooBig);
   Op ops[kOps];
   if (count && !trap::copy_in(ops, addr, count * sizeof(Op))) return Sys::fail(d::EFAULT_);
+  // Per POSIX and Darwin sysv_sem.c, only nonzero sem_op alters the set (SEM_A);
+  // wait-for-zero and empty batches require read permission (SEM_R).
+  bool alter = false;
+  for (int n = 0; n < count; ++n)
+    if (ops[n].delta != 0) alter = true;
   const auto cred = proc::cred();
   const int32_t pid = proc::self_pid();
   ThreadHost* th = current_thread();
@@ -245,15 +250,17 @@ Sys operate(int id, uint64_t addr, int count) {
       s = lookup(id);
       if (waiter) *waiter = {};
       if (!s) return Sys::fail(waiter ? kRemoved : d::EINVAL_);
-      if (!permitted(s->info, cred, 2)) return Sys::fail(d::EACCES_);
+      if (!permitted(s->info, cred, alter ? 2 : 4)) return Sys::fail(d::EACCES_);
       if (interrupted || thread_ending()) return Sys::fail(d::EINTR_);
+      // Validate every index up front so an earlier blocking op cannot hang a bad batch.
+      for (int n = 0; n < count; ++n)
+        if (ops[n].index >= s->info.count) return Sys::fail(kBadIndex);
       waiter = nullptr;
       auto values = s->values;
       std::array<int, kSems> undo{};
       bool has_undo = false;
       for (int n = 0; n < count; ++n) {
         const auto [index, delta, flags] = ops[n];
-        if (index >= s->info.count) return Sys::fail(kBadIndex);
         int next = values[index] + delta;
         if (next > kMax) return Sys::fail(d::ERANGE_);
         if (next < 0 || (!delta && next)) {

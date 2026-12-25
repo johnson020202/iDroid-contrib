@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 
+#include "darwin.h"
 #include "log.h"
 #include "path.h"
 
@@ -188,10 +189,17 @@ void trim(const char*& p, size_t& n) {
 }
 
 bool ensure_dir(const char* dir) {
-  struct stat st;
-  if (stat(dir, &st) == 0) return S_ISDIR(st.st_mode);
-  if (mkdir(dir, 0755) != 0 && errno != EEXIST) return false;
-  (void)chmod(dir, 0755);
+  struct stat st{};
+  if (lstat(dir, &st) == 0) return S_ISDIR(st.st_mode);
+  if (errno != ENOENT) return false;
+  if (mkdir(dir, 0755) != 0) {
+    if (errno != EEXIST) return false;
+    return lstat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+  }
+  int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  (void)fchmod(fd, 0755);
+  close(fd);
   return true;
 }
 
@@ -235,17 +243,24 @@ bool write_file_atomic(const char* dst, const char* data, size_t len) {
 
 void ensure_xart_gigalocker(const char* uuid) {
   char xarts_dir[path::kMax];
-  if (path::resolve("/private/xarts", true, xarts_dir) != 0) return;
-  struct stat st;
-  if (stat(xarts_dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
-  char gl_path[path::kMax + 64];
-  int n = snprintf(gl_path, sizeof gl_path, "%s/%s.gl", xarts_dir, uuid);
-  if (n <= 0 || static_cast<size_t>(n) >= sizeof gl_path) return;
-  int fd = open(gl_path, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+  if (path::resolve("/private/xarts", false, xarts_dir, nullptr, "/", true) != 0) return;
+  int dir_fd = open(xarts_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) return;
+  char gl_name[64];
+  int n = snprintf(gl_name, sizeof gl_name, "%s.gl", uuid);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof gl_name) {
+    close(dir_fd);
+    return;
+  }
+  int fd = openat(dir_fd, gl_name, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
   if (fd >= 0) {
-    (void)fchmod(fd, 0644);
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+      (void)fchmod(fd, 0644);
+    }
     close(fd);
   }
+  close(dir_fd);
 }
 
 }  // namespace
@@ -357,8 +372,20 @@ bool parse(const char* text, size_t len, Data* out) {
 enum class LoadStatus { kOk, kNotFound, kMalformed, kIoError };
 
 LoadStatus load_file(const char* file_path, Data* out) {
-  int fd = open(file_path, O_RDONLY | O_CLOEXEC);
+  int fd = open(file_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return errno == ENOENT ? LoadStatus::kNotFound : LoadStatus::kIoError;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) {
+    int err = errno;
+    close(fd);
+    errno = err;
+    return LoadStatus::kIoError;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(fd);
+    errno = EINVAL;
+    return LoadStatus::kIoError;
+  }
   char buf[4096];
   size_t total = 0;
   for (;;) {
@@ -384,8 +411,20 @@ LoadStatus load_file(const char* file_path, Data* out) {
 }
 
 int acquire_lock(const char* lock_path) {
-  int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  int fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
   if (fd < 0) return -1;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) {
+    int err = errno;
+    close(fd);
+    errno = err;
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(fd);
+    errno = EINVAL;
+    return -1;
+  }
   (void)fchmod(fd, 0644);
   while (flock(fd, LOCK_EX) != 0) {
     if (errno == EINTR) continue;
@@ -410,7 +449,14 @@ void init(bool* created) {
   g_data = Data{};
 
   char hp[path::kMax];
-  if (path::resolve(kRelPath, true, hp) != 0) return;
+  int resolve_err = path::resolve(kRelPath, false, hp, nullptr, "/", true);
+  if (resolve_err != 0) {
+    if (resolve_err == darwin::ELOOP_) {
+      g_read_failed = true;
+      logf("ikernel: refusing symlinked device identity path %s", kRelPath);
+    }
+    return;
+  }
 
   Data loaded{};
   LoadStatus st = load_file(hp, &loaded);
@@ -429,16 +475,16 @@ void init(bool* created) {
   // Only create a persisted identity when the root actually has a Data volume (/private/var).
   // Synthetic test roots (e.g. iokittest) without /private/var keep their registry defaults.
   char var_dir[path::kMax];
-  if (path::resolve("/private/var", true, var_dir) != 0) return;
-  struct stat vst;
-  if (stat(var_dir, &vst) != 0 || !S_ISDIR(vst.st_mode)) return;
+  if (path::resolve("/private/var", false, var_dir, nullptr, "/", true) != 0) return;
+  struct stat vst{};
+  if (lstat(var_dir, &vst) != 0 || !S_ISDIR(vst.st_mode)) return;
 
   char db_dir[path::kMax];
   char idroid_dir[path::kMax];
   char lock_path[path::kMax];
-  if (path::resolve("/private/var/db", true, db_dir) != 0 ||
-      path::resolve("/private/var/db/idroid", true, idroid_dir) != 0 ||
-      path::resolve(kLockRelPath, true, lock_path) != 0 ||
+  if (path::resolve("/private/var/db", false, db_dir, nullptr, "/", true) != 0 ||
+      path::resolve("/private/var/db/idroid", false, idroid_dir, nullptr, "/", true) != 0 ||
+      path::resolve(kLockRelPath, false, lock_path, nullptr, "/", true) != 0 ||
       !ensure_dir(db_dir) || !ensure_dir(idroid_dir)) {
     logf("ikernel: cannot prepare device identity directory under %s; keeping legacy identity", var_dir);
     return;
@@ -499,17 +545,67 @@ bool sync_mobilegestalt_cache(const char* root) {
   if (wlen <= 0 || static_cast<size_t>(wlen) >= sizeof want) return false;
 
   char last[96] = {};
-  if (FILE* f = fopen(marker.c_str(), "r")) {
-    if (!fgets(last, sizeof last, f)) last[0] = '\0';
-    fclose(f);
+  int mfd = open(marker.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (mfd >= 0) {
+    struct stat mst{};
+    if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode)) {
+      close(mfd);
+      return false;
+    }
+    size_t off = 0;
+    while (off < sizeof last - 1) {
+      ssize_t n = read(mfd, last + off, sizeof last - 1 - off);
+      if (n > 0) {
+        off += static_cast<size_t>(n);
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) {
+        close(mfd);
+        return false;
+      }
+      break;
+    }
+    last[off] = '\0';
+    close(mfd);
+  } else if (errno != ENOENT) {
+    return false;
   }
   if (strcmp(last, want) == 0) return false;
 
-  const std::string cache = std::string(root) +
-      "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
-      "/Library/Caches/com.apple.MobileGestalt.plist";
-  if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
-    return write_file_atomic(marker.c_str(), want, strlen(want));
+  static constexpr const char* kCacheDirs[] = {
+      "private",
+      "var",
+      "containers",
+      "Shared",
+      "SystemGroup",
+      "systemgroup.com.apple.mobilegestaltcache",
+      "Library",
+      "Caches",
+  };
+  int dir_fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) return false;
+  bool cache_missing = false;
+  for (const char* part : kCacheDirs) {
+    int next_fd = openat(dir_fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(dir_fd);
+    if (next_fd < 0) {
+      if (errno == ENOENT) {
+        cache_missing = true;
+        dir_fd = -1;
+        break;
+      }
+      return false;
+    }
+    dir_fd = next_fd;
+  }
+  bool cleared = cache_missing;
+  if (!cache_missing) {
+    cleared = (unlinkat(dir_fd, "com.apple.MobileGestalt.plist", 0) == 0 || errno == ENOENT);
+    close(dir_fd);
+  }
+  if (cleared) {
+    return write_file_atomic(marker.c_str(), want, static_cast<size_t>(wlen));
   }
   return false;
 }

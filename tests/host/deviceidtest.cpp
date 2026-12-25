@@ -313,6 +313,166 @@ int main() {
     std::filesystem::remove_all(home, mg_ec);
   }
 
+  // 9. Symlinked identity, lock, db dir, xART gigalocker, and FIFO must never escape root,
+  // hang, or chmod external files.
+  {
+    std::string outside = make_temp_dir("deviceid-outside");
+    std::string secret_id = outside + "/secret-identity";
+    device_id::Data decoy{};
+    check(device_id::generate(&decoy), "generate decoy outside identity");
+    char decoy_text[512];
+    check(device_id::format(decoy, decoy_text, sizeof decoy_text), "format decoy identity");
+    if (FILE* f = fopen(secret_id.c_str(), "w")) {
+      fputs(decoy_text, f);
+      fclose(f);
+    }
+    chmod(secret_id.c_str(), 0600);
+
+    // 9a. Symlinked device-identity must not be read or followed.
+    std::string sym_root = make_temp_dir("deviceid-symid");
+    std::filesystem::create_directories(sym_root + "/private/var/db/idroid");
+    check(symlink(secret_id.c_str(), (sym_root + "/private/var/db/idroid/device-identity").c_str()) == 0,
+          "create symlinked device-identity");
+    device_id::reset_for_test();
+    path::set_root(sym_root.c_str());
+    device_id::init(&created);
+    check(!device_id::active() && device_id::read_failed() && !created &&
+              strcmp(device_id::serial(), decoy.serial) != 0,
+          "symlinked device-identity rejected without reading target");
+
+    // 9b. Dangling symlinked device-identity must not be followed or replaced.
+    std::string dang_root = make_temp_dir("deviceid-dangling");
+    std::filesystem::create_directories(dang_root + "/private/var/db/idroid");
+    std::string dang_target = outside + "/never-create-me";
+    check(symlink(dang_target.c_str(), (dang_root + "/private/var/db/idroid/device-identity").c_str()) == 0,
+          "create dangling device-identity symlink");
+    device_id::reset_for_test();
+    path::set_root(dang_root.c_str());
+    device_id::init(&created);
+    struct stat sst{};
+    check(!device_id::active() && device_id::read_failed() && !created &&
+              lstat(dang_target.c_str(), &sst) != 0 && errno == ENOENT,
+          "dangling device-identity symlink rejected without creating target");
+
+    // 9c. FIFO at device-identity must fail immediately instead of blocking.
+    std::string fifo_root = make_temp_dir("deviceid-fifo");
+    std::filesystem::create_directories(fifo_root + "/private/var/db/idroid");
+    check(mkfifo((fifo_root + "/private/var/db/idroid/device-identity").c_str(), 0644) == 0,
+          "create FIFO device-identity");
+    device_id::reset_for_test();
+    path::set_root(fifo_root.c_str());
+    device_id::init(&created);
+    check(!device_id::active() && device_id::read_failed() && !created,
+          "FIFO device-identity rejected without blocking");
+
+    // 9d. Symlinked lock file must not be followed or chmod'd.
+    std::string lock_target = outside + "/lock-target";
+    if (FILE* f = fopen(lock_target.c_str(), "w")) {
+      fputs("keep\n", f);
+      fclose(f);
+    }
+    chmod(lock_target.c_str(), 0600);
+    std::string lock_root = make_temp_dir("deviceid-symlink-lock");
+    std::filesystem::create_directories(lock_root + "/private/var/db/idroid");
+    check(symlink(lock_target.c_str(), (lock_root + "/private/var/db/idroid/.device-identity.lock").c_str()) == 0,
+          "create symlinked lock file");
+    device_id::reset_for_test();
+    path::set_root(lock_root.c_str());
+    device_id::init(&created);
+    check(!device_id::active() && !created &&
+              lstat(lock_target.c_str(), &sst) == 0 && (sst.st_mode & 0777) == 0600,
+          "symlinked lock file rejected without chmod");
+
+    // 9e. Symlinked /private/var/db directory must not escape root or chmod target.
+    std::string db_target = outside + "/db-target";
+    mkdir(db_target.c_str(), 0700);
+    std::string db_root = make_temp_dir("deviceid-symlink-db");
+    std::filesystem::create_directories(db_root + "/private/var");
+    check(symlink(db_target.c_str(), (db_root + "/private/var/db").c_str()) == 0,
+          "create symlinked /private/var/db");
+    device_id::reset_for_test();
+    path::set_root(db_root.c_str());
+    device_id::init(&created);
+    check(!device_id::active() && !created &&
+              lstat(db_target.c_str(), &sst) == 0 && (sst.st_mode & 0777) == 0700 &&
+              lstat((db_target + "/idroid").c_str(), &sst) != 0 && errno == ENOENT,
+          "symlinked /private/var/db rejected without modifying target");
+
+    // 9f. Symlinked xART directory and gigalocker must not escape root or chmod target.
+    std::string xart_root = make_temp_dir("deviceid-xart");
+    std::filesystem::create_directories(xart_root + "/private/var");
+    std::string xart_target = outside + "/xart-target";
+    mkdir(xart_target.c_str(), 0700);
+    check(symlink(xart_target.c_str(), (xart_root + "/private/xarts").c_str()) == 0,
+          "create symlinked /private/xarts");
+    device_id::reset_for_test();
+    path::set_root(xart_root.c_str());
+    device_id::init(&created);
+    std::string xuuid = device_id::uuid_str();
+    check(device_id::active() && created &&
+              lstat((xart_target + "/" + xuuid + ".gl").c_str(), &sst) != 0 && errno == ENOENT,
+          "symlinked /private/xarts does not create gigalocker outside root");
+    unlink((xart_root + "/private/xarts").c_str());
+    mkdir((xart_root + "/private/xarts").c_str(), 0755);
+    std::string gl_target = outside + "/gl-target";
+    if (FILE* f = fopen(gl_target.c_str(), "w")) {
+      fputs("keep\n", f);
+      fclose(f);
+    }
+    chmod(gl_target.c_str(), 0600);
+    check(symlink(gl_target.c_str(), (xart_root + "/private/xarts/" + xuuid + ".gl").c_str()) == 0,
+          "create symlinked gigalocker");
+    device_id::reset_for_test();
+    device_id::init(&created);
+    check(device_id::active() && !created &&
+              lstat(gl_target.c_str(), &sst) == 0 && (sst.st_mode & 0777) == 0600,
+          "symlinked gigalocker rejected without chmod");
+
+    // 9g. sync_mobilegestalt_cache must reject symlinked cache directories and markers.
+    std::string mg_home = make_temp_dir("deviceid-mg-sym");
+    std::string mg_root = mg_home + "/root";
+    std::string mg_lib = mg_root +
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library";
+    std::filesystem::create_directories(mg_lib);
+    std::string out_cache_dir = outside + "/caches";
+    mkdir(out_cache_dir.c_str(), 0755);
+    std::string out_plist = out_cache_dir + "/com.apple.MobileGestalt.plist";
+    if (FILE* f = fopen(out_plist.c_str(), "w")) {
+      fputs("outside\n", f);
+      fclose(f);
+    }
+    check(symlink(out_cache_dir.c_str(), (mg_lib + "/Caches").c_str()) == 0,
+          "create symlinked MobileGestalt Caches dir");
+    device_id::reset_for_test();
+    path::set_root(mg_root.c_str());
+    device_id::init(&created);
+    check(device_id::active() && !device_id::sync_mobilegestalt_cache(mg_root.c_str()) &&
+              lstat(out_plist.c_str(), &sst) == 0 &&
+              lstat((mg_home + "/device-identity.applied").c_str(), &sst) != 0 && errno == ENOENT,
+          "sync_mobilegestalt_cache refuses symlinked Caches directory");
+    unlink((mg_lib + "/Caches").c_str());
+    mkdir((mg_lib + "/Caches").c_str(), 0755);
+    std::string out_marker = outside + "/marker";
+    if (FILE* f = fopen(out_marker.c_str(), "w")) {
+      fputs("outside\n", f);
+      fclose(f);
+    }
+    check(symlink(out_marker.c_str(), (mg_home + "/device-identity.applied").c_str()) == 0,
+          "create symlinked applied marker");
+    check(!device_id::sync_mobilegestalt_cache(mg_root.c_str()),
+          "sync_mobilegestalt_cache refuses symlinked marker");
+
+    std::error_code sec;
+    std::filesystem::remove_all(outside, sec);
+    std::filesystem::remove_all(sym_root, sec);
+    std::filesystem::remove_all(dang_root, sec);
+    std::filesystem::remove_all(fifo_root, sec);
+    std::filesystem::remove_all(lock_root, sec);
+    std::filesystem::remove_all(db_root, sec);
+    std::filesystem::remove_all(xart_root, sec);
+    std::filesystem::remove_all(mg_home, sec);
+  }
+
   std::error_code ec;
   std::filesystem::remove_all(bare, ec);
   std::filesystem::remove_all(root1, ec);

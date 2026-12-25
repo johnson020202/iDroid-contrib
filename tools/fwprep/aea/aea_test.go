@@ -5,11 +5,13 @@ package aea
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -142,4 +144,103 @@ func TestGetPrivateKeyRetriesOn5xx(t *testing.T) {
 	if hits.Load() != 2 {
 		t.Fatalf("hits = %d, want 2", hits.Load())
 	}
+}
+
+func TestGetPrivateKeyRejectsOversizedResponse(t *testing.T) {
+	var hits atomic.Int32
+	oversized := bytes.Repeat([]byte("A"), maxFCSKeyBytes+1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write(oversized)
+	}))
+	defer srv.Close()
+
+	oldDelay := fcsRetryDelay
+	t.Cleanup(func() { fcsRetryDelay = oldDelay })
+	fcsRetryDelay = 0
+
+	md := Metadata{"com.apple.wkms.fcs-key-url": []byte(srv.URL)}
+	_, err := md.GetPrivateKey(nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("got err = %v, want oversized response error", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestGetPrivateKey404WithOversizedBodyReturnsStatusError(t *testing.T) {
+	var hits atomic.Int32
+	oversized := bytes.Repeat([]byte("E"), maxFCSKeyBytes+16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		w.Write(oversized)
+	}))
+	defer srv.Close()
+
+	oldDelay := fcsRetryDelay
+	t.Cleanup(func() { fcsRetryDelay = oldDelay })
+	fcsRetryDelay = 0
+
+	md := Metadata{"com.apple.wkms.fcs-key-url": []byte(srv.URL)}
+	_, err := md.GetPrivateKey(nil)
+	if err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("got err = %v, want HTTP 404 error", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
+}
+
+func makeTestAEA(magic [4]byte, rawEntries ...[]byte) []byte {
+	var auth bytes.Buffer
+	for _, entry := range rawEntries {
+		binary.Write(&auth, binary.LittleEndian, uint32(4+len(entry)))
+		auth.Write(entry)
+	}
+	var out bytes.Buffer
+	hdr := Header{Magic: magic, AuthDataLength: uint32(auth.Len())}
+	binary.Write(&out, binary.LittleEndian, &hdr)
+	out.Write(auth.Bytes())
+	return out.Bytes()
+}
+
+func TestReadMetadataValidation(t *testing.T) {
+	magic := [4]byte{'A', 'E', 'A', '1'}
+
+	t.Run("valid", func(t *testing.T) {
+		data := makeTestAEA(magic, []byte("encryption_key\x00deadbeef"), []byte("k2\x00v2"))
+		md, err := ReadMetadata(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatalf("ReadMetadata failed: %v", err)
+		}
+		if string(md["encryption_key"]) != "deadbeef" || string(md["k2"]) != "v2" {
+			t.Fatalf("unexpected metadata: %v", md)
+		}
+	})
+
+	t.Run("quotes invalid magic", func(t *testing.T) {
+		data := makeTestAEA([4]byte{'X', '\n', '\x00', 'Y'})
+		_, err := ReadMetadata(bytes.NewReader(data), int64(len(data)))
+		if err == nil || !strings.Contains(err.Error(), `\n`) {
+			t.Fatalf("got err = %v, want quoted magic error", err)
+		}
+	})
+
+	t.Run("rejects empty key", func(t *testing.T) {
+		data := makeTestAEA(magic, []byte("\x00val"))
+		_, err := ReadMetadata(bytes.NewReader(data), int64(len(data)))
+		if err == nil || !strings.Contains(err.Error(), "empty key") {
+			t.Fatalf("got err = %v, want empty key error", err)
+		}
+	})
+
+	t.Run("rejects duplicate key", func(t *testing.T) {
+		data := makeTestAEA(magic, []byte("encryption_key\x00aaaa"), []byte("encryption_key\x00bbbb"))
+		_, err := ReadMetadata(bytes.NewReader(data), int64(len(data)))
+		if err == nil || !strings.Contains(err.Error(), "duplicate key") {
+			t.Fatalf("got err = %v, want duplicate key error", err)
+		}
+	})
 }

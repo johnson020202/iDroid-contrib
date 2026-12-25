@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -302,6 +303,174 @@ func TestSyncTweakDaemons(t *testing.T) {
 		if _, err := os.Stat(list); !os.IsNotExist(err) {
 			t.Fatal("a list with packages off", err)
 		}
+	}
+}
+
+func TestPackageJobsAndTweakDaemonsConfineRootAndSkipFIFOs(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+
+	// Prepare a valid launchd.plist and outside decoy plist/tweak.
+	xpc := filepath.Join(root, "System/Library/xpc")
+	jobs := filepath.Join(root, "private/var/jb/Library/LaunchDaemons")
+	tweaks := filepath.Join(root, "private/var/jb/usr/lib/TweakInject")
+	for _, d := range []string{xpc, jobs, tweaks} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	const lsdKey = "/System/Library/LaunchDaemons/com.apple.lsd.plist"
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		lsdKey: map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	outsideJob := filepath.Join(outside, "outside.plist")
+	if err := writePlist(outsideJob, map[string]any{"Label": "org.example.outside", "Program": "/var/jb/bin/x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideJob, filepath.Join(jobs, "sym.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(jobs, "fifo.plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobs, "huge.plist"), make([]byte, packageJobMaxSize+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncPackageJobs(root, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if lds := doc["LaunchDaemons"].(map[string]any); len(lds) != 1 {
+		t.Fatalf("expected only firmware job, got %v", reflect.ValueOf(lds).MapKeys())
+	}
+
+	// Symlinked LaunchDaemons directory must not pull jobs from outside root.
+	symRoot := t.TempDir()
+	symXpc := filepath.Join(symRoot, "System/Library/xpc")
+	jbLib := filepath.Join(symRoot, "private/var/jb/Library")
+	for _, d := range []string{symXpc, jbLib} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symCache := filepath.Join(symXpc, "launchd.plist")
+	if err := writePlist(symCache, map[string]any{"LaunchDaemons": map[string]any{
+		lsdKey: map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(jbLib, "LaunchDaemons")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncPackageJobs(symRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(symCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if lds := doc["LaunchDaemons"].(map[string]any); len(lds) != 1 {
+		t.Fatalf("symlinked LaunchDaemons escaped root: %v", reflect.ValueOf(lds).MapKeys())
+	}
+
+	// Symlinked launchd.plist and FIFO launchd.plist must fail instead of following/blocking.
+	badCacheRoot := t.TempDir()
+	badXpc := filepath.Join(badCacheRoot, "System/Library/xpc")
+	if err := os.MkdirAll(badXpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideJob, filepath.Join(badXpc, "launchd.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncPackageJobs(badCacheRoot, true); err == nil {
+		t.Fatal("symlinked launchd.plist was accepted")
+	}
+	if err := os.Remove(filepath.Join(badXpc, "launchd.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(badXpc, "launchd.plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncPackageJobs(badCacheRoot, true); err == nil {
+		t.Fatal("FIFO launchd.plist was accepted")
+	}
+
+	// Tweak filters: skip symlinked plist, FIFO plist, and symlinked DynamicLibraries escaping root.
+	outsideTweak := filepath.Join(outside, "Escape.plist")
+	if err := os.WriteFile(outsideTweak, []byte(`{ Filter = { Executables = ( escapedd ); }; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "Escape.dylib"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTweak, filepath.Join(tweaks, "Sym.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tweaks, "Sym.dylib"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(tweaks, "Pipe.plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tweaks, "Pipe.dylib"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	msDir := filepath.Join(root, "private/var/jb/Library/MobileSubstrate")
+	if err := os.MkdirAll(msDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(msDir, "DynamicLibraries")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTweakDaemons(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, tweakDaemonsPath)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected tweak-daemons created: %v", err)
+	}
+
+	// Symlinked tweak-daemons cache file or parent directory must fail safely.
+	outsideList := filepath.Join(outside, "tweak-daemons")
+	if err := os.WriteFile(outsideList, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(root, tweakDaemonsPath)
+	if err := os.MkdirAll(filepath.Dir(list), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideList, list); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTweakDaemons(root, false); err == nil {
+		t.Fatal("symlinked tweak-daemons was accepted")
+	}
+	if raw, err := os.ReadFile(outsideList); err != nil || string(raw) != "keep\n" {
+		t.Fatalf("outside tweak-daemons modified: %q, %v", raw, err)
+	}
+	symCacheRoot := t.TempDir()
+	cachesDir := filepath.Join(symCacheRoot, "System/Library/Caches")
+	if err := os.MkdirAll(cachesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(cachesDir, "idroid")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTweakDaemons(symCacheRoot, false); err == nil {
+		t.Fatal("symlinked System/Library/Caches/idroid was accepted")
 	}
 }
 

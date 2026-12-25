@@ -15,7 +15,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -46,12 +49,86 @@ func isPackageJobKey(key string) bool {
 	return strings.HasPrefix(key, packageJobKey)
 }
 
+var (
+	errNotRegularFile = errors.New("not a regular file")
+	errFileTooLarge   = errors.New("file exceeds size limit")
+)
+
+// openNoFollowDir opens rel under root one directory component at a time with
+// O_DIRECTORY|O_NOFOLLOW so guest-writable symlinks cannot escape root.
+func openNoFollowDir(root, rel string) (int, error) {
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			unix.Close(fd)
+			return -1, fmt.Errorf("invalid path component %q", part)
+		}
+		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// readRegularAt opens name directly beneath dirfd without following symlinks or
+// blocking on FIFOs, verifies it is a regular file, and caps reads when maxSize > 0.
+func readRegularAt(dirfd int, name string, maxSize int64) ([]byte, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return nil, fmt.Errorf("invalid file name %q", name)
+	}
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errNotRegularFile
+	}
+	if maxSize > 0 && st.Size() > maxSize {
+		return nil, errFileTooLarge
+	}
+	if maxSize <= 0 {
+		return io.ReadAll(f)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxSize {
+		return nil, errFileTooLarge
+	}
+	return raw, nil
+}
+
 // packageJobs reads the jobs packages have installed, by their key in launchd's cache. A file that is not a job is reported and
 // left out.
 func packageJobs(root string) map[string]map[string]any {
 	jobs := map[string]map[string]any{}
-	dir := filepath.Join(root, "private", packageJobDir)
-	entries, err := os.ReadDir(dir)
+	rel := filepath.Join("private", strings.TrimPrefix(packageJobDir, "/"))
+	dirfd, err := openNoFollowDir(root, rel)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			fmt.Printf("package jobs left out: %s contains a symbolic link\n", packageJobDir)
+		}
+		return jobs
+	}
+	dirFile := os.NewFile(uintptr(dirfd), rel)
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		return jobs
 	}
@@ -60,7 +137,7 @@ func packageJobs(root string) map[string]map[string]any {
 		if !strings.HasSuffix(name, ".plist") {
 			continue
 		}
-		job, err := readPackageJob(filepath.Join(dir, name))
+		job, err := readPackageJobAt(int(dirFile.Fd()), name)
 		if err != nil {
 			fmt.Printf("package job %s left out: %v\n", name, err)
 			continue
@@ -70,16 +147,12 @@ func packageJobs(root string) map[string]map[string]any {
 	return jobs
 }
 
-func readPackageJob(path string) (map[string]any, error) {
-	st, err := os.Lstat(path)
+func readPackageJobAt(dirfd int, name string) (map[string]any, error) {
+	raw, err := readRegularAt(dirfd, name, packageJobMaxSize)
 	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() || st.Size() > packageJobMaxSize {
-		return nil, fmt.Errorf("not a job's file")
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+		if errors.Is(err, errNotRegularFile) || errors.Is(err, errFileTooLarge) || errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("not a job's file")
+		}
 		return nil, err
 	}
 	var job map[string]any
@@ -109,14 +182,23 @@ func readPackageJob(path string) (map[string]any, error) {
 // syncPackageJobs makes the package jobs of launchd's cache the ones packages have
 // installed (enable), or none. The cache is written only when that changes it.
 func syncPackageJobs(root string, enable bool) error {
-	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
-	raw, err := os.ReadFile(cachePath)
-	if os.IsNotExist(err) {
+	cacheDirRel := "System/Library/xpc"
+	cacheFD, err := openNoFollowDir(root, cacheDirRel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open launchd.plist directory: %w", err)
+	}
+	raw, err := readRegularAt(cacheFD, "launchd.plist", 0)
+	unix.Close(cacheFD)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
 	}
+	cachePath := filepath.Join(root, cacheDirRel, "launchd.plist")
 	// Before every boot, and on most systems there are no package jobs to add or remove:
 	// a cache without the keys' prefix has no package job. A binary property list stores
 	// a string as ASCII, or as UTF-16BE when a job's file name has non-ASCII characters.
@@ -245,9 +327,16 @@ const (
 func tweakDaemons(root string) []string {
 	seen := map[string]bool{}
 	for _, dir := range []string{"usr/lib/TweakInject", "Library/MobileSubstrate/DynamicLibraries"} {
-		dir = filepath.Join(root, "private/var/jb", dir)
-		entries, err := os.ReadDir(dir) // (the second is a link to the first where the app has made it one)
+		rel := "private/var/jb/" + dir
+		dirfd, err := openNoFollowDir(root, rel)
 		if err != nil {
+			// DynamicLibraries is normally a symlink to usr/lib/TweakInject, already scanned above.
+			continue
+		}
+		dirFile := os.NewFile(uintptr(dirfd), rel)
+		entries, err := dirFile.ReadDir(-1)
+		if err != nil {
+			dirFile.Close()
 			continue
 		}
 		for _, e := range entries {
@@ -255,14 +344,11 @@ func tweakDaemons(root string) []string {
 			if !ok {
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(dir, name+".dylib")); err != nil {
+			var st unix.Stat_t
+			if err := unix.Fstatat(int(dirFile.Fd()), name+".dylib", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				continue
 			}
-			st, err := os.Lstat(filepath.Join(dir, e.Name()))
-			if err != nil || !st.Mode().IsRegular() || st.Size() > packageJobMaxSize {
-				continue
-			}
-			raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			raw, err := readRegularAt(int(dirFile.Fd()), e.Name(), packageJobMaxSize)
 			if err != nil {
 				continue
 			}
@@ -285,6 +371,7 @@ func tweakDaemons(root string) []string {
 				seen[exe] = true
 			}
 		}
+		dirFile.Close()
 	}
 	names := make([]string, 0, len(seen))
 	for name := range seen {
@@ -307,11 +394,25 @@ func syncTweakDaemons(root string, enable bool) error {
 			want = []byte(strings.Join(names, "\n") + "\n")
 		}
 	}
-	have, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return err
+	var have []byte
+	exists := false
+	dirRel := filepath.ToSlash(filepath.Dir(tweakDaemonsPath))
+	base := filepath.Base(tweakDaemonsPath)
+	cacheFD, err := openNoFollowDir(root, dirRel)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		have, err = readRegularAt(cacheFD, base, packageJobMaxSize)
+		unix.Close(cacheFD)
+		if err == nil {
+			exists = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
-	if string(have) == string(want) && (err == nil) == (want != nil) {
+	if bytes.Equal(have, want) && exists == (want != nil) {
 		return nil
 	}
 	if want == nil {

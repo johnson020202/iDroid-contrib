@@ -50,8 +50,15 @@ static CMAcceleration acceleration(Vector3 v) {
 - (CMAcceleration)userAcceleration { return acceleration(sample.linear); }
 - (CMRotationRate)rotationRate { return (CMRotationRate){sample.rate.x, sample.rate.y, sample.rate.z}; }
 - (CMCalibratedMagneticField)magneticField {
-  return (CMCalibratedMagneticField){{sample.field.x, sample.field.y, sample.field.z},
-      hasSensor(&sample, Magnetometer) ? sample.accuracy - 1 : CMMagneticFieldCalibrationAccuracyUncalibrated};
+  int level = CMMagneticFieldCalibrationAccuracyUncalibrated;
+  if (hasSensor(&sample, Magnetometer)) {
+    level = sample.accuracy - 1;
+    if (level < CMMagneticFieldCalibrationAccuracyUncalibrated)
+      level = CMMagneticFieldCalibrationAccuracyUncalibrated;
+    else if (level > CMMagneticFieldCalibrationAccuracyHigh)
+      level = CMMagneticFieldCalibrationAccuracyHigh;
+  }
+  return (CMCalibratedMagneticField){{sample.field.x, sample.field.y, sample.field.z}, level};
 }
 - (id)copyWithZone:(NSZone *)zone { return self; }
 @end

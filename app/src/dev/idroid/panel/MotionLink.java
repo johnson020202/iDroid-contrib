@@ -30,9 +30,8 @@ final class MotionLink implements SensorEventListener {
     private final SensorManager manager;
     private final long[] times = new long[TYPES.length];
     private final float[] values = new float[15];
-    private float headingError;
+    private float headingError = -1f;
     private final float[] quaternion = new float[4], portrait = new float[4];
-    private final float[] matrix = new float[9], angles = new float[3];
     private boolean magnetic;
     private Handler worker;
     private static MotionLink instance;
@@ -148,11 +147,13 @@ final class MotionLink implements SensorEventListener {
         }
         MotionAxes.remapQuaternion(rotation, quaternion, portrait);
         for (float component : portrait) data.putFloat(component);
-        SensorManager.getRotationMatrixFromVector(matrix, portrait);
-        SensorManager.getOrientation(matrix, angles);
-        data.putFloat(magnetic ? (float)((Math.toDegrees(angles[0]) + 360) % 360) : -1);
+        data.putFloat(headingFromEnu(magnetic, times[5] != 0, portrait));
         data.putFloat(magnetic ? headingError : -1);
         return data.array();
+    }
+
+    static float headingFromEnu(boolean magnetic, boolean hasRotation, float[] portrait) {
+        return magnetic && hasRotation ? MotionAxes.headingFromEnuQuaternion(portrait) : -1f;
     }
 
     private void stop() {
@@ -164,6 +165,8 @@ final class MotionLink implements SensorEventListener {
         Arrays.fill(values, 0);
         Arrays.fill(quaternion, 0);
         accuracy = 0;
+        headingError = -1f;
+        magnetic = false;
     }
 
     @Override public synchronized void onSensorChanged(SensorEvent event) {

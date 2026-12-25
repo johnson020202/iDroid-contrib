@@ -497,7 +497,7 @@ def main():
 
     if args.releases:
         try:
-            raw = json.loads(Path(args.releases).read_text())
+            raw = json.loads(Path(args.releases).read_bytes())
         except OSError as error:
             fail(f"--releases {args.releases}: {error.strerror or error}")
         except ValueError as error:

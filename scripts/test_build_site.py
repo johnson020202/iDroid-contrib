@@ -170,13 +170,15 @@ class SiteBuild(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as d:
             fixture = Path(d) / "releases.json"
-            fixture.write_text(json.dumps(releases), encoding="utf-8")
+            fixture.write_text(json.dumps(releases, ensure_ascii=False), encoding="utf-8-sig")
             out = Path(d) / "site"
             with patch.object(site, "git_date", return_value="2026-12-17"), patch.object(
                 sys, "argv", ["build-site.py", "--releases", str(fixture), "--out", str(out)]
             ):
                 site.main()
 
+            zh_notes = (out / "zh/releases/0.11/index.html").read_text(encoding="utf-8")
+            self.assertIn("0.11 的更新说明，适用于安卓", zh_notes)
             download = (out / "download/index.html").read_text(encoding="utf-8")
             self.assertIn(f'href="{apk_url}"', download)
             self.assertIn("iDroid 0.10", download)

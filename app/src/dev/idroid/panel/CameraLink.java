@@ -322,8 +322,9 @@ final class CameraLink implements Closeable {
                 }
                 return;
             }
-            boolean sendCal = (mode == 11 || mode == 12 || mode == 13);
-            int baseMode = sendCal ? mode - 6 : mode;
+            // Modes 5-7: legacy streams; 8-9, 11: VideoEncoderLink (11 = CarPlay AVC); 10: zoom.
+            boolean sendCal = (mode == 12 || mode == 13 || mode == 14);
+            int baseMode = sendCal ? mode - 7 : mode;
             if (baseMode != 5 && baseMode != 6 && baseMode != 7) return;
             socket.setSoTimeout(0);
             client = new Client(socket, peerPid, baseMode == 7, baseMode == 6, sendCal);

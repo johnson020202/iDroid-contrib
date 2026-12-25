@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/blacktop/lzfse-cgo"
@@ -623,7 +624,10 @@ func readPrologue(r io.ReaderAt, size int64, symmetricKey []byte) (mainKey []byt
 	if err := binary.Read(bytes.NewReader(rootHdrData), binary.LittleEndian, &root); err != nil {
 		return nil, root, clusterMAC, 0, err
 	}
-	offset, _ = f.Seek(0, io.SeekCurrent)
+	offset, err = f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, root, clusterMAC, 0, fmt.Errorf("failed to determine cluster start offset: %w", err)
+	}
 	return mainKey, root, encRootHdr.ClusterHmac, offset, nil
 }
 
@@ -637,28 +641,61 @@ func decrypt(in, out string, symmetricKey []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to get input file info: %w", err)
 	}
+	if !finfo.Mode().IsRegular() {
+		return "", fmt.Errorf("decrypt: input is not a regular file")
+	}
 	mainKey, rootHdr, clusterMAC, offset, err := readPrologue(f, finfo.Size(), symmetricKey)
 	if err != nil {
 		return "", err
 	}
+	if existing, err := os.Lstat(out); err == nil {
+		if !existing.Mode().IsRegular() {
+			return "", fmt.Errorf("decrypt: output path is not a regular file")
+		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("decrypt: failed to inspect output path: %w", err)
+	}
 
-	of, err := os.Create(out)
+	of, err := os.CreateTemp(filepath.Dir(out), ".aea-decrypt-*")
 	if err != nil {
 		return "", fmt.Errorf("failed to create output file: %v", err)
 	}
-	defer of.Close()
+	tmpName := of.Name()
+	committed := false
+	defer func() {
+		if of != nil {
+			of.Close()
+		}
+		if !committed {
+			os.Remove(tmpName)
+		}
+	}()
 
 	if err := decryptClusters(context.Background(), f, finfo.Size(), offset, of, mainKey, clusterMAC, rootHdr); err != nil {
 		return "", fmt.Errorf("failed to decrypt clusters: %v", err)
 	}
 
-	finfo, err = of.Stat()
+	outInfo, err := of.Stat()
 	if err != nil {
 		return "", fmt.Errorf("failed to get output file info: %v", err)
 	}
-	if int(finfo.Size()) != int(rootHdr.FileSize) {
-		return "", fmt.Errorf("invalid file size: %d; expected %d", finfo.Size(), rootHdr.FileSize)
+	if outInfo.Size() < 0 || uint64(outInfo.Size()) != rootHdr.FileSize {
+		return "", fmt.Errorf("invalid file size: %d; expected %d", outInfo.Size(), rootHdr.FileSize)
 	}
+	if err := of.Close(); err != nil {
+		of = nil
+		return "", fmt.Errorf("failed to close output file: %w", err)
+	}
+	of = nil
+	if existing, err := os.Lstat(out); err == nil && !existing.Mode().IsRegular() {
+		return "", fmt.Errorf("decrypt: output path is not a regular file")
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("decrypt: failed to inspect output path: %w", err)
+	}
+	if err := os.Rename(tmpName, out); err != nil {
+		return "", fmt.Errorf("failed to publish output file: %w", err)
+	}
+	committed = true
 
 	return out, nil
 }

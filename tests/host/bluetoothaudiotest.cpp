@@ -297,8 +297,9 @@ static void check_partial_sync(int controller, Id provider, Id previous, int pid
       break;
     }
     assert(hit_eagain && sent > 0);
-    // Tell the server to send one packet and close, then wait until EOF arrives too.
-    assert(write(gate[1], &done, 1) == 1);
+    // Tell the server how many packets our TX cursor reports transmitted, then stop sending.
+    uint32_t tx_sent = sent;
+    assert(write(gate[1], &tx_sent, sizeof tx_sent) == sizeof tx_sent);
     close(gate[1]);
     pollfd p{cfd, POLLIN | POLLHUP, 0};
     assert(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN));
@@ -347,9 +348,36 @@ static void check_partial_sync(int controller, Id provider, Id previous, int pid
     put(srx, 0, rhead);
     assert(invoke(server, B___channel_sync, sfd, 1) == 0);
   }
-  // Wait until the child fills the socket buffer, then send one packet and close.
-  assert(read(gate[0], &step, 1) == 1);
+  // Wait until the child fills the socket buffer, then drain every queued packet and
+  // confirm the server received the exact count the child's TX cursor reported. Draining
+  // also empties sfd's receive queue so drop(sfd) sends clean EOF rather than ECONNRESET.
+  uint32_t expected_sent = 0;
+  assert(read(gate[0], &expected_sent, sizeof expected_sent) == sizeof expected_sent);
   close(gate[0]);
+  unsigned drained = 0;
+  for (;;) {
+    assert(invoke(server, B___channel_sync, sfd, 1) == 0);
+    unsigned rhead = get<unsigned>(srx, 0), khead = get<unsigned>(srx, 4);
+    if (rhead == khead) {
+      pollfd p{sfd, POLLIN, 0};
+      int wait_ms = drained < expected_sent ? 3000 : 20;
+      int pr = poll(&p, 1, wait_ms);
+      if (pr == 0) break;
+      assert(pr == 1 && (p.revents & POLLIN));
+      continue;
+    }
+    while (rhead != khead) {
+      auto* sdesc = srx + get<uint64_t>(srx, 56);
+      unsigned idx = get<unsigned>(sdesc, 8 * rhead);
+      auto* smd = srx + get<uint64_t>(srx, 48) + idx * get<uint16_t>(srx, 24);
+      auto* sbuf = srx + get<uint64_t>(srx, 32) + get<unsigned>(smd, 68) * get<unsigned>(srx, 16);
+      assert(get<unsigned>(smd, 32) == 2048u && get<unsigned>(sbuf, 0) == 0xA0000000u + drained);
+      rhead = (rhead + 1) % sslots;
+      ++drained;
+    }
+    put(srx, 0, rhead);
+  }
+  assert(drained == expected_sent);
   auto* stx = smem + get<uint64_t>(smem, 368);
   stage_tx(smem, 0, 4u, 0x33333333u);
   put(stx, 0, 1u);

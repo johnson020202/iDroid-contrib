@@ -424,6 +424,29 @@ public final class InstallJobsTest {
             Files.createSymbolicLink(new File(resStore.inbox, ".results").toPath(), fakeResults.toPath());
             check(resStore.list().get(0).stage.equals("waiting"));
 
+            // recover() must not delete receipts through a symlinked .results directory.
+            InstallJobs.Job oldFinished = new InstallJobs.Job("20200101000000000-0000", "old.ipa");
+            resStore.fail(oldFinished, null, "bad ZIP");
+            File victimReceipt = new File(fakeResults, oldFinished.id);
+            write(victimReceipt, "installed\ndev.example.keep");
+            for (int i = 0; i < 33; i++)
+                resStore.fail(new InstallJobs.Job(InstallJobs.newId(), "newer.ipa"), null, "bad ZIP");
+            resStore.recover();
+            check(victimReceipt.isFile());
+
+            // recover() must not discard staging or modify jobs through a symlinked inbox.
+            File symInboxHome = new File(hardHome, "sym-inbox");
+            InstallJobs symInboxStore = new InstallJobs(symInboxHome);
+            InstallJobs.Job activeJob = new InstallJobs.Job(InstallJobs.newId(), "active.ipa");
+            symInboxStore.save(activeJob, "unpacking", "");
+            File targetInbox = new File(hardHome, "target-inbox");
+            File targetPartFile = new File(new File(targetInbox, activeJob.id + ".part"), "keep.bin");
+            write(targetPartFile, "staging");
+            check(symInboxStore.inbox.getParentFile().mkdirs());
+            Files.createSymbolicLink(symInboxStore.inbox.toPath(), targetInbox.toPath());
+            symInboxStore.recover();
+            check(targetPartFile.isFile() && symInboxStore.list().get(0).stage.equals("unpacking"));
+
             System.out.println("InstallJobsTest passed: offline, interruption, isolation, retention and cleanup");
         } finally {
             InstallJobs.deletePart(home);

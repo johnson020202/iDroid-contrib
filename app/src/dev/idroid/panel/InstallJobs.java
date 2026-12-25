@@ -307,7 +307,6 @@ final class InstallJobs {
         String[] ids = jobs.list();
         if (ids == null) return all;
         Arrays.sort(ids, Collections.reverseOrder());
-        boolean resultsOk = Files.isDirectory(results.toPath(), LinkOption.NOFOLLOW_LINKS);
         for (String id : ids) {
             if (!id.matches(ID)) continue;
             try {
@@ -319,7 +318,7 @@ final class InstallJobs {
                 j.detail = row[3];
                 if ("waiting".equals(j.stage)) {
                     boolean pending = isPartDirectory(new File(inbox, id + ".part")) || published(id);
-                    if (resultsOk) {
+                    if (Files.isDirectory(results.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                         String[] receipt = read(new File(results, id)).split("\n", 2);
                         if (receipt.length == 2) {
                             j.stage = receipt[0];
@@ -337,6 +336,8 @@ final class InstallJobs {
 
     // 仅由唯一解包线程在任务之间执行，禁止清理 iOS 正在安装或等待恢复的完整目录。
     void recover() throws IOException {
+        if (Files.exists(inbox.toPath(), LinkOption.NOFOLLOW_LINKS)
+                && !Files.isDirectory(inbox.toPath(), LinkOption.NOFOLLOW_LINKS)) return;
         // Android can stop after publishing a job but before removing the claimed source.
         // GuestShare will offer it again on startup. Keep the job and receipt for resumeShare.
         boolean pendingReal = Files.isDirectory(pendingShares.toPath(), LinkOption.NOFOLLOW_LINKS);
@@ -348,6 +349,8 @@ final class InstallJobs {
 
         int keep = 0;
         for (Job j : list()) {
+            if (Files.exists(inbox.toPath(), LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isDirectory(inbox.toPath(), LinkOption.NOFOLLOW_LINKS)) return;
             File part = new File(inbox, j.id + ".part");
             if ("queued".equals(j.stage) || "unpacking".equals(j.stage) ||
                     ("waiting".equals(j.stage) && isPartDirectory(part))) {
@@ -360,7 +363,9 @@ final class InstallJobs {
             if (canTrim && j.finished() && ++keep > 32 && !published(j.id)
                     && !claimed.contains(j.id.substring(j.id.length() - UUID_LENGTH))) {
                 Files.deleteIfExists(new File(jobs, j.id).toPath());
-                Files.deleteIfExists(new File(results, j.id).toPath());
+                if (Files.isDirectory(results.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(new File(results, j.id).toPath());
+                }
             }
         }
         if (Files.isDirectory(inbox.toPath(), LinkOption.NOFOLLOW_LINKS)) {

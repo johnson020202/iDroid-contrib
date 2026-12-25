@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // After an unexpected reboot or kernel panic during an earlier boot (#1200, #2492),
@@ -40,33 +41,31 @@ func isSQLiteDBName(name string) bool {
 		strings.HasSuffix(name, ".db")
 }
 
-// inspectRegularFile checks a path without following symlinks. It reports whether the
-// file is a regular file, its byte count, and whether every byte read was zero.
-func inspectRegularFile(path string) (regular bool, size int64, zeroOnly bool, err error) {
-	info, err := os.Lstat(path)
+// containerInspectAt opens name under dirfd with O_NOFOLLOW and O_NONBLOCK so a
+// symlink or FIFO can never escape dirfd or block fwprep. It reports whether the
+// entry is a regular file, its byte count, and whether every byte read was zero.
+func containerInspectAt(dirfd int, name string) (regular bool, size int64, zeroOnly bool, err error) {
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return false, 0, true, nil
+		}
+		if errors.Is(err, unix.ELOOP) {
+			return false, 0, false, nil
 		}
 		return false, 0, false, err
 	}
-	if !info.Mode().IsRegular() {
-		return false, 0, false, nil
-	}
-	if info.Size() == 0 {
-		return true, 0, true, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false, 0, false, err
-	}
+	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	finfo, err := f.Stat()
 	if err != nil {
 		return false, 0, false, err
 	}
-	if !os.SameFile(info, finfo) || !finfo.Mode().IsRegular() {
+	if !finfo.Mode().IsRegular() {
 		return false, 0, false, nil
+	}
+	if finfo.Size() == 0 {
+		return true, 0, true, nil
 	}
 	buf := make([]byte, 32*1024)
 	var total int64
@@ -87,35 +86,36 @@ func inspectRegularFile(path string) (regular bool, size int64, zeroOnly bool, e
 	}
 }
 
-func isZeroFilledRegularFile(path string) (bool, error) {
-	regular, size, zeroOnly, err := inspectRegularFile(path)
+func isZeroFilledRegularFileAt(dirfd int, name string) (bool, error) {
+	regular, size, zeroOnly, err := containerInspectAt(dirfd, name)
 	if err != nil {
 		return false, err
 	}
 	return regular && size > 0 && zeroOnly, nil
 }
 
-// hasRecoverableTransactionSidecar reports whether a database has a -wal or -journal
-// file that could allow SQLite to recover committed pages (e.g. a valid WAL holding
-// page 1 after an interrupted checkpoint, or a hot rollback journal). Any existing
-// non-zero or non-regular -wal/-journal fails closed and preserves the database.
-func hasRecoverableTransactionSidecar(dbPath string) (bool, error) {
+// hasRecoverableTransactionSidecarAt reports whether a database under dirfd has a
+// -wal or -journal file that could allow SQLite to recover committed pages (e.g. a
+// valid WAL holding page 1 after an interrupted checkpoint, or a hot rollback
+// journal). Any existing non-zero or non-regular -wal/-journal fails closed and
+// preserves the database.
+func hasRecoverableTransactionSidecarAt(dirfd int, name string) (bool, error) {
+	var st unix.Stat_t
 	for _, s := range sqliteRecoverySidecars {
-		sidecar := dbPath + s
-		info, err := os.Lstat(sidecar)
-		if err != nil {
-			if os.IsNotExist(err) {
+		sidecar := name + s
+		if err := unix.Fstatat(dirfd, sidecar, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
 			return true, err
 		}
-		if !info.Mode().IsRegular() {
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return true, nil
 		}
-		if info.Size() == 0 {
+		if st.Size == 0 {
 			continue
 		}
-		regular, _, zeroOnly, err := inspectRegularFile(sidecar)
+		regular, _, zeroOnly, err := containerInspectAt(dirfd, sidecar)
 		if err != nil {
 			return true, err
 		}
@@ -126,18 +126,19 @@ func hasRecoverableTransactionSidecar(dbPath string) (bool, error) {
 	return false, nil
 }
 
-func pickCorruptSuffix(paths []string) (string, error) {
+func pickCorruptSuffixAt(dirfd int, names []string) (string, error) {
+	var st unix.Stat_t
 	for n := 1; ; n++ {
 		suffix := ".corrupt"
 		if n > 1 {
 			suffix = fmt.Sprintf(".corrupt.%d", n)
 		}
 		taken := false
-		for _, p := range paths {
-			if _, err := os.Lstat(p + suffix); err == nil {
+		for _, name := range names {
+			if err := unix.Fstatat(dirfd, name+suffix, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
 				taken = true
 				break
-			} else if !os.IsNotExist(err) {
+			} else if !errors.Is(err, unix.ENOENT) {
 				return "", err
 			}
 		}
@@ -147,31 +148,30 @@ func pickCorruptSuffix(paths []string) (string, error) {
 	}
 }
 
-func quarantineZeroedContainerDB(root, relDir, name string) error {
-	path := filepath.Join(root, filepath.FromSlash(relDir), name)
-	zeroed, err := isZeroFilledRegularFile(path)
+func quarantineZeroedContainerDBAt(dirfd int, relDir, name string) error {
+	zeroed, err := isZeroFilledRegularFileAt(dirfd, name)
 	if err != nil || !zeroed {
 		return err
 	}
-	recoverable, err := hasRecoverableTransactionSidecar(path)
+	recoverable, err := hasRecoverableTransactionSidecarAt(dirfd, name)
 	if err != nil || recoverable {
 		return err
 	}
-	targets := []string{path}
+	targets := []string{name}
+	var st unix.Stat_t
 	for _, s := range sqliteSidecarSuffixes {
-		sidecar := path + s
-		info, err := os.Lstat(sidecar)
-		if err != nil {
-			if os.IsNotExist(err) {
+		sidecar := name + s
+		if err := unix.Fstatat(dirfd, sidecar, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
 			return err
 		}
-		if info.Mode().IsRegular() {
+		if st.Mode&unix.S_IFMT == unix.S_IFREG {
 			targets = append(targets, sidecar)
 		}
 	}
-	suffix, err := pickCorruptSuffix(targets)
+	suffix, err := pickCorruptSuffixAt(dirfd, targets)
 	if err != nil {
 		return err
 	}
@@ -183,12 +183,12 @@ func quarantineZeroedContainerDB(root, relDir, name string) error {
 	rollback := func() {
 		for i := len(movedSidecars) - 1; i >= 0; i-- {
 			s := movedSidecars[i]
-			_ = os.Rename(s+suffix, s)
+			_ = unix.Renameat(dirfd, s+suffix, dirfd, s)
 		}
 	}
 	for _, sidecar := range targets[1:] {
-		if err := os.Rename(sidecar, sidecar+suffix); err != nil {
-			if os.IsNotExist(err) {
+		if err := unix.Renameat(dirfd, sidecar, dirfd, sidecar+suffix); err != nil {
+			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
 			rollback()
@@ -196,7 +196,7 @@ func quarantineZeroedContainerDB(root, relDir, name string) error {
 		}
 		movedSidecars = append(movedSidecars, sidecar)
 	}
-	if err := os.Rename(path, path+suffix); err != nil {
+	if err := unix.Renameat(dirfd, name, dirfd, name+suffix); err != nil {
 		rollback()
 		return err
 	}
@@ -205,32 +205,41 @@ func quarantineZeroedContainerDB(root, relDir, name string) error {
 	return nil
 }
 
-// realDirWithin checks that relDir exists under root without crossing any symlink.
-func realDirWithin(root, relDir string) (string, bool, error) {
-	cur := root
+// containerOpenNoFollowDir opens relDir under root without crossing any symlink,
+// returning (fd, true, nil) when it exists as a real directory.
+func containerOpenNoFollowDir(root, relDir string) (int, bool, error) {
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
+			return -1, false, nil
+		}
+		return -1, false, err
+	}
 	for _, part := range strings.Split(relDir, "/") {
-		if part == "" {
+		if part == "" || part == "." {
 			continue
 		}
-		cur = filepath.Join(cur, part)
-		info, err := os.Lstat(cur)
+		if part == ".." {
+			unix.Close(fd)
+			return -1, false, fmt.Errorf("invalid path component %q", part)
+		}
+		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		unix.Close(fd)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return "", false, nil
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+				return -1, false, nil
 			}
-			return "", false, err
+			return -1, false, err
 		}
-		if !info.IsDir() {
-			return "", false, nil
-		}
+		fd = next
 	}
-	return cur, true, nil
+	return fd, true, nil
 }
 
 func quarantineZeroedContainerDBs(root string) error {
 	var failed []error
 	for _, relDir := range containerManagerDBDirs {
-		dir, ok, err := realDirWithin(root, relDir)
+		dirfd, ok, err := containerOpenNoFollowDir(root, relDir)
 		if err != nil {
 			failed = append(failed, err)
 			continue
@@ -238,8 +247,17 @@ func quarantineZeroedContainerDBs(root string) error {
 		if !ok {
 			continue
 		}
-		entries, err := os.ReadDir(dir)
+		dupFD, err := unix.Dup(dirfd)
 		if err != nil {
+			unix.Close(dirfd)
+			failed = append(failed, err)
+			continue
+		}
+		dirFile := os.NewFile(uintptr(dupFD), relDir)
+		entries, err := dirFile.ReadDir(-1)
+		dirFile.Close()
+		if err != nil {
+			unix.Close(dirfd)
 			failed = append(failed, err)
 			continue
 		}
@@ -247,10 +265,11 @@ func quarantineZeroedContainerDBs(root string) error {
 			if !isSQLiteDBName(ent.Name()) {
 				continue
 			}
-			if err := quarantineZeroedContainerDB(root, relDir, ent.Name()); err != nil {
+			if err := quarantineZeroedContainerDBAt(dirfd, relDir, ent.Name()); err != nil {
 				failed = append(failed, err)
 			}
 		}
+		unix.Close(dirfd)
 	}
 	return errors.Join(failed...)
 }

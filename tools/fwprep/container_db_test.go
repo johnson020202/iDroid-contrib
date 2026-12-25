@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -384,5 +385,54 @@ func TestQuarantineZeroedContainerDBsContinuesAfterError(t *testing.T) {
 	}
 	if _, statErr := os.Stat(zeroDB + ".corrupt"); statErr != nil {
 		t.Fatalf("zero-filled DB backup missing: %v", statErr)
+	}
+}
+
+func TestQuarantineZeroedContainerDBsSkipsFIFOsAndSymlinkSidecars(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/mobile/Library/MobileContainerManager")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// FIFO DB must be skipped without blocking.
+	fifoDB := filepath.Join(dir, "fifo.sqlite3")
+	if err := syscall.Mkfifo(fifoDB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-filled DB with a FIFO -wal sidecar must fail closed without blocking.
+	walFifoDB := filepath.Join(dir, "wal_fifo.sqlite3")
+	if err := os.WriteFile(walFifoDB, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(walFifoDB+"-wal", 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-filled DB with a symlinked -wal sidecar must fail closed.
+	outsideWal := filepath.Join(t.TempDir(), "outside-wal")
+	if err := os.WriteFile(outsideWal, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	walSymDB := filepath.Join(dir, "wal_sym.sqlite3")
+	if err := os.WriteFile(walSymDB, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideWal, walSymDB+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := quarantineZeroedContainerDBs(root); err != nil {
+		t.Fatalf("quarantineZeroedContainerDBs failed on FIFOs/symlink sidecars: %v", err)
+	}
+	if _, err := os.Lstat(fifoDB); err != nil {
+		t.Fatalf("FIFO DB was moved or removed: %v", err)
+	}
+	if _, err := os.Lstat(walFifoDB); err != nil {
+		t.Fatalf("DB with FIFO WAL was moved: %v", err)
+	}
+	if _, err := os.Lstat(walSymDB); err != nil {
+		t.Fatalf("DB with symlinked WAL was moved: %v", err)
 	}
 }

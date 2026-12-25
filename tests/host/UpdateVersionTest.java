@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import java.io.ByteArrayInputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 public final class UpdateVersionTest {
@@ -40,13 +39,22 @@ public final class UpdateVersionTest {
         byte[] ok = "hello-update".getBytes(StandardCharsets.UTF_8);
         check("hello-update".equals(UpdateVersion.readBounded(new ByteArrayInputStream(ok), ok.length)),
                 "exact limit allowed");
+        check(UpdateVersion.readBoundedBytes(new ByteArrayInputStream(ok), ok.length).length == ok.length,
+                "exact byte limit allowed");
         boolean rejected = false;
         try {
             UpdateVersion.readBounded(new ByteArrayInputStream(ok), ok.length - 1);
-        } catch (IOException expected) {
+        } catch (UpdateVersion.TooLargeException expected) {
             rejected = true;
         }
-        check(rejected, "oversized input rejected with IOException");
+        check(rejected, "oversized input rejected with TooLargeException");
+        boolean rejectedBytes = false;
+        try {
+            UpdateVersion.readBoundedBytes(new ByteArrayInputStream(ok), ok.length - 1);
+        } catch (UpdateVersion.TooLargeException expected) {
+            rejectedBytes = true;
+        }
+        check(rejectedBytes, "oversized byte input rejected with TooLargeException");
         check("".equals(UpdateVersion.readBounded(new ByteArrayInputStream(new byte[0]), 0)),
                 "empty input at 0 limit allowed");
 

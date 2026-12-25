@@ -16,6 +16,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -259,7 +260,8 @@ final class UpdateCheck {
             if (code != 200) throw new IOException("HTTP " + code);
             UpdateFeed feed;
             try (InputStream in = h.getInputStream()) {
-                feed = UpdateFeed.read(in);
+                byte[] body = UpdateVersion.readBoundedBytes(in, UpdateVersion.MAX_RESPONSE_BYTES);
+                feed = UpdateFeed.read(new ByteArrayInputStream(body));
             } catch (IOException e) {
                 throw e;
             } catch (Exception e) {  // the parser's word for a feed that is not one
@@ -294,9 +296,12 @@ final class UpdateCheck {
         synchronized (cacheLock) {
             Path p = new File(new File(Kernel.home(c), "update-feed"), name).toPath();
             if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) return null;
+            if (Files.size(p) > UpdateVersion.MAX_CACHE_BYTES) return null;
             String all;
             try (InputStream in = Files.newInputStream(p, LinkOption.NOFOLLOW_LINKS)) {
                 all = UpdateVersion.readBounded(in, UpdateVersion.MAX_CACHE_BYTES);
+            } catch (UpdateVersion.TooLargeException ignored) {
+                return null;
             }
             int etag = all.indexOf('\n'), title = all.indexOf('\n', etag + 1), link = all.indexOf('\n', title + 1);
             if (etag < 0 || title < 0 || link < 0) return null;
@@ -317,11 +322,13 @@ final class UpdateCheck {
                     + UpdateVersion.singleLine(e.title) + "\n"
                     + UpdateVersion.singleLine(e.link) + "\n"
                     + (e.html == null ? "" : e.html);
+            byte[] bytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            if (bytes.length > UpdateVersion.MAX_CACHE_BYTES) return;
             // Written to an unpredictable temp file, then atomically moved into place.
             Path next = Files.createTempFile(dir, name + ".", ".new");
             boolean moved = false;
             try {
-                Files.write(next, payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                Files.write(next, bytes);
                 try {
                     Files.move(next, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
                 } catch (AtomicMoveNotSupportedException ignored) {

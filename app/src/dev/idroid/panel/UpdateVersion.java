@@ -72,19 +72,33 @@ final class UpdateVersion {
         return parts.length > 1 && parts[1].matches("[0-9]{1,18}") ? Long.parseLong(parts[1]) : 0;
     }
 
-    /** Reads at most maxBytes UTF-8 bytes from in, failing with IOException if larger. */
-    static String readBounded(InputStream in, int maxBytes) throws IOException {
+    /** Thrown when a bounded stream exceeds the configured byte limit. */
+    static final class TooLargeException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        TooLargeException(String message) {
+            super(message);
+        }
+    }
+
+    /** Reads at most maxBytes from in, failing with TooLargeException if larger. */
+    static byte[] readBoundedBytes(InputStream in, int maxBytes) throws IOException {
         if (maxBytes < 0) throw new IllegalArgumentException("negative maxBytes");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int total = 0;
         for (int n; (n = in.read(buf)) != -1; ) {
             if (n == 0) continue;
-            if (n > maxBytes - total) throw new IOException("update response too large");
+            if (n > maxBytes - total) throw new TooLargeException("update response too large");
             out.write(buf, 0, n);
             total += n;
         }
-        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        return out.toByteArray();
+    }
+
+    /** Reads at most maxBytes UTF-8 bytes from in, failing with TooLargeException if larger. */
+    static String readBounded(InputStream in, int maxBytes) throws IOException {
+        return new String(readBoundedBytes(in, maxBytes), StandardCharsets.UTF_8);
     }
 
     /** Strips CR/LF so line-delimited cache headers cannot split into extra fields. */

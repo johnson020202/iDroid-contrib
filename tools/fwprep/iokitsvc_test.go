@@ -367,4 +367,62 @@ func TestPackageServicesConfineRootAndSkipFIFOs(t *testing.T) {
 	if err := syncRestoredJobs(badLaunchdRoot, map[string]bool{"com.apple.fairplayd.H2": true}); err == nil {
 		t.Fatal("symlinked launchd.plist.orig was accepted")
 	}
+
+	// Identical generated cache larger than packageServicesCacheMaxSize must not be rewritten.
+	largeRoot := t.TempDir()
+	largeWant := bytes.Repeat([]byte("w"), packageServicesCacheMaxSize+16)
+	if err := writePackageServices(largeRoot, largeWant); err != nil {
+		t.Fatalf("initial large writePackageServices failed: %v", err)
+	}
+	largeBin := filepath.Join(largeRoot, packageServicesPath)
+	beforeInfo, err := os.Stat(largeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePackageServices(largeRoot, largeWant); err != nil {
+		t.Fatalf("second large writePackageServices failed: %v", err)
+	}
+	afterInfo, err := os.Stat(largeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatal("identical large package-services.bin was unnecessarily rewritten")
+	}
+
+	// syncRestoredJobs must refresh .launchd.sha256 whenever it updates launchd.plist.
+	sumRoot := t.TempDir()
+	sumXpc := filepath.Join(sumRoot, "System/Library/xpc")
+	if err := os.MkdirAll(sumXpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const restoredLabel = "com.apple.fairplayd.H2"
+	sumLaunchd := filepath.Join(sumXpc, "launchd.plist")
+	if err := writePlist(sumLaunchd, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(sumLaunchd+".orig", map[string]any{
+		"LaunchDaemons": map[string]any{
+			restoredLabel: map[string]any{"Label": restoredLabel, "RunAtLoad": true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sumXpc, launchdCacheSumFile), []byte("stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncRestoredJobs(sumRoot, map[string]bool{restoredLabel: true}); err != nil {
+		t.Fatalf("syncRestoredJobs failed: %v", err)
+	}
+	updatedRaw, err := os.ReadFile(sumLaunchd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSum, err := os.ReadFile(filepath.Join(sumXpc, launchdCacheSumFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotSum) != launchdChecksum(updatedRaw) {
+		t.Fatalf("stale %s after syncRestoredJobs: got %q, want %q", launchdCacheSumFile, gotSum, launchdChecksum(updatedRaw))
+	}
 }

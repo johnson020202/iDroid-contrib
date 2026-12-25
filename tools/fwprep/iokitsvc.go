@@ -53,7 +53,7 @@ var (
 	errPkgSvcTooLarge   = errors.New("file exceeds size limit")
 )
 
-func iokitOpenNoFollowDir(root, rel string) (int, error) {
+func iokitWalkNoFollowDir(root, rel string, create bool) (int, error) {
 	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
@@ -65,6 +65,12 @@ func iokitOpenNoFollowDir(root, rel string) (int, error) {
 		if part == ".." {
 			unix.Close(fd)
 			return -1, fmt.Errorf("invalid path component %q", part)
+		}
+		if create {
+			if err := unix.Mkdirat(fd, part, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+				unix.Close(fd)
+				return -1, err
+			}
 		}
 		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		unix.Close(fd)
@@ -76,31 +82,12 @@ func iokitOpenNoFollowDir(root, rel string) (int, error) {
 	return fd, nil
 }
 
+func iokitOpenNoFollowDir(root, rel string) (int, error) {
+	return iokitWalkNoFollowDir(root, rel, false)
+}
+
 func iokitMkdirNoFollow(root, rel string) (int, error) {
-	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, err
-	}
-	for _, part := range strings.Split(rel, "/") {
-		if part == "" || part == "." {
-			continue
-		}
-		if part == ".." {
-			unix.Close(fd)
-			return -1, fmt.Errorf("invalid path component %q", part)
-		}
-		if err := unix.Mkdirat(fd, part, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
-			unix.Close(fd)
-			return -1, err
-		}
-		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		unix.Close(fd)
-		if err != nil {
-			return -1, err
-		}
-		fd = next
-	}
-	return fd, nil
+	return iokitWalkNoFollowDir(root, rel, true)
 }
 
 func iokitReadRegularAt(dirfd int, name string, maxSize int64) ([]byte, error) {
@@ -400,7 +387,11 @@ func writePackageServices(root string, want []byte) error {
 		return iokitWriteAtomicAt(cacheFD, base, want, 0o644)
 	}
 	defer unix.Close(cacheFD)
-	have, err := iokitReadRegularAt(cacheFD, base, packageServicesCacheMaxSize)
+	maxRead := int64(packageServicesCacheMaxSize)
+	if int64(len(want)) > maxRead {
+		maxRead = int64(len(want))
+	}
+	have, err := iokitReadRegularAt(cacheFD, base, maxRead)
 	oversized := errors.Is(err, errPkgSvcTooLarge)
 	if err != nil && !errors.Is(err, os.ErrNotExist) && !oversized {
 		return err
@@ -534,5 +525,9 @@ func syncRestoredJobs(root string, restored map[string]bool) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	return iokitWriteAtomicAt(xpcFD, "launchd.plist", out, 0o644)
+	if err := iokitWriteAtomicAt(xpcFD, "launchd.plist", out, 0o644); err != nil {
+		return err
+	}
+	_ = iokitWriteAtomicAt(xpcFD, launchdCacheSumFile, []byte(launchdChecksum(out)), 0o644)
+	return nil
 }

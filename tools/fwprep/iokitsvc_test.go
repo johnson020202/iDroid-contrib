@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -211,5 +213,158 @@ func TestPackageServiceRestoresJobs(t *testing.T) {
 		if overrides()[wanted] != true {
 			t.Fatalf("%s is not disabled with packages off", wanted)
 		}
+	}
+}
+
+func TestPackageServicesConfineRootAndSkipFIFOs(t *testing.T) {
+	outside := t.TempDir()
+	outsideManifest := filepath.Join(outside, "escape.plist")
+	if err := writePlist(outsideManifest, map[string]any{
+		"IOClass": "org_example_Escape",
+		"Socket":  "/var/jb/tmp/escape.sock",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	manifests := filepath.Join(root, "private/var/jb/Library/idroid/IOKitServices")
+	if err := os.MkdirAll(manifests, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideManifest, filepath.Join(manifests, "sym.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(manifests, "fifo.plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(manifests, "huge.plist"), map[string]any{
+		"IOClass": "org_example_Huge",
+		"Socket":  "/var/jb/tmp/huge.sock",
+		"Properties": map[string]any{
+			"Blob": strings.Repeat("a", packageServiceMaxSize+1),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncPackageServices(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, packageServicesPath)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected package-services.bin created: %v", err)
+	}
+
+	// Symlinked IOKitServices directory must not pull manifests from outside root.
+	symDirRoot := t.TempDir()
+	idroidDir := filepath.Join(symDirRoot, "private/var/jb/Library/idroid")
+	if err := os.MkdirAll(idroidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(idroidDir, "IOKitServices")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncPackageServices(symDirRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(symDirRoot, packageServicesPath)); !os.IsNotExist(err) {
+		t.Fatalf("symlinked IOKitServices escaped root: %v", err)
+	}
+
+	// Symlinked package-services.bin or parent directory must fail without touching outside.
+	outsideBin := filepath.Join(outside, "package-services.bin")
+	if err := os.WriteFile(outsideBin, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(root, packageServicesPath)
+	if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideBin, binPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncPackageServices(root, false); err == nil {
+		t.Fatal("symlinked package-services.bin was accepted")
+	}
+	if got, err := os.ReadFile(outsideBin); err != nil || string(got) != "keep" {
+		t.Fatalf("outside package-services.bin modified: %q, %v", got, err)
+	}
+	symCacheRoot := t.TempDir()
+	cachesDir := filepath.Join(symCacheRoot, "System/Library/Caches")
+	if err := os.MkdirAll(cachesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(cachesDir, "idroid")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncPackageServices(symCacheRoot, false); err == nil {
+		t.Fatal("symlinked System/Library/Caches/idroid was accepted")
+	}
+
+	// Oversized regular package-services.bin must be removed (disabled) or replaced (enabled).
+	bigRoot := t.TempDir()
+	bigBin := filepath.Join(bigRoot, packageServicesPath)
+	bigManifests := filepath.Join(bigRoot, "private/var/jb/Library/idroid/IOKitServices")
+	for _, d := range []string{filepath.Dir(bigBin), bigManifests} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(bigBin, bytes.Repeat([]byte("x"), packageServicesCacheMaxSize+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncPackageServices(bigRoot, false); err != nil {
+		t.Fatalf("disable sync with oversized package-services.bin failed: %v", err)
+	}
+	if _, err := os.Stat(bigBin); !os.IsNotExist(err) {
+		t.Fatalf("oversized package-services.bin was not removed: %v", err)
+	}
+	if err := os.WriteFile(bigBin, bytes.Repeat([]byte("x"), packageServicesCacheMaxSize+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(bigManifests, "ok.plist"), map[string]any{
+		"IOClass": "org_example_Ok",
+		"Socket":  "/var/jb/tmp/ok.sock",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncPackageServices(bigRoot, true); err != nil {
+		t.Fatalf("enable sync with oversized package-services.bin failed: %v", err)
+	}
+	if st, err := os.Stat(bigBin); err != nil || st.Size() >= packageServicesCacheMaxSize {
+		t.Fatalf("oversized package-services.bin not replaced: %v, %v", st, err)
+	}
+
+	// syncRestoredJobs must refuse symlinked/FIFO launchd.plist and symlinked launchd.plist.orig.
+	badLaunchdRoot := t.TempDir()
+	xpc := filepath.Join(badLaunchdRoot, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launchdPath := filepath.Join(xpc, "launchd.plist")
+	if err := os.Symlink(outsideManifest, launchdPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncRestoredJobs(badLaunchdRoot, map[string]bool{"com.apple.fairplayd.H2": true}); err == nil {
+		t.Fatal("symlinked launchd.plist was accepted")
+	}
+	if err := os.Remove(launchdPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(launchdPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncRestoredJobs(badLaunchdRoot, map[string]bool{"com.apple.fairplayd.H2": true}); err == nil {
+		t.Fatal("FIFO launchd.plist was accepted")
+	}
+	if err := os.Remove(launchdPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(launchdPath, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideManifest, launchdPath+".orig"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncRestoredJobs(badLaunchdRoot, map[string]bool{"com.apple.fairplayd.H2": true}); err == nil {
+		t.Fatal("symlinked launchd.plist.orig was accepted")
 	}
 }

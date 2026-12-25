@@ -24,23 +24,154 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
 
 const (
-	packageServiceDir   = "/var/jb/Library/idroid/IOKitServices"
-	packageServicesPath = "System/Library/Caches/idroid/package-services.bin"
+	packageServiceDir           = "/var/jb/Library/idroid/IOKitServices"
+	packageServicesPath         = "System/Library/Caches/idroid/package-services.bin"
+	packageServicesCacheMaxSize = 16 << 20
 	// A manifest is small; so is a class's name, and a socket's path has to fit an address.
 	packageServiceMaxSize = 256 << 10
 	packageServiceMaxName = 127
 	packageServiceMaxPath = 100
 )
+
+var (
+	errPkgSvcNotRegular = errors.New("not a regular file")
+	errPkgSvcTooLarge   = errors.New("file exceeds size limit")
+)
+
+func iokitOpenNoFollowDir(root, rel string) (int, error) {
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			unix.Close(fd)
+			return -1, fmt.Errorf("invalid path component %q", part)
+		}
+		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+func iokitMkdirNoFollow(root, rel string) (int, error) {
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			unix.Close(fd)
+			return -1, fmt.Errorf("invalid path component %q", part)
+		}
+		if err := unix.Mkdirat(fd, part, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+			unix.Close(fd)
+			return -1, err
+		}
+		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+func iokitReadRegularAt(dirfd int, name string, maxSize int64) ([]byte, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return nil, fmt.Errorf("invalid file name %q", name)
+	}
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errPkgSvcNotRegular
+	}
+	if maxSize > 0 && st.Size() > maxSize {
+		return nil, errPkgSvcTooLarge
+	}
+	if maxSize <= 0 {
+		return io.ReadAll(f)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxSize {
+		return nil, errPkgSvcTooLarge
+	}
+	return raw, nil
+}
+
+func iokitWriteAtomicAt(dirfd int, name string, data []byte, perm uint32) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := "." + name + ".tmp." + hex.EncodeToString(rnd[:])
+	fd, err := unix.Openat(dirfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), tmp)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Chmod(os.FileMode(perm)); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	if err := unix.Renameat(dirfd, tmp, dirfd, name); err != nil {
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return err
+	}
+	return nil
+}
 
 // What a manifest may not set among Properties: they are the service's identity, set from
 // its other keys.
@@ -112,16 +243,12 @@ func registryValue(v any, depth int) (value, error) {
 	return nil, fmt.Errorf("a value of a kind the registry does not have (%T)", v)
 }
 
-func readPackageService(path string) (*packageService, error) {
-	st, err := os.Lstat(path)
+func readPackageServiceAt(dirfd int, name string) (*packageService, error) {
+	raw, err := iokitReadRegularAt(dirfd, name, packageServiceMaxSize)
 	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() || st.Size() > packageServiceMaxSize {
-		return nil, fmt.Errorf("not a manifest's file")
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+		if errors.Is(err, errPkgSvcNotRegular) || errors.Is(err, errPkgSvcTooLarge) || errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("not a manifest's file")
+		}
 		return nil, err
 	}
 	var doc map[string]any
@@ -182,11 +309,21 @@ func readPackageService(path string) (*packageService, error) {
 // packageServices reads the manifests, in their files' order. Of two for one class the
 // first is kept.
 func packageServices(root string) []*packageService {
-	dir := filepath.Join(root, "private", packageServiceDir)
-	entries, err := os.ReadDir(dir) // (sorted by name)
+	rel := filepath.ToSlash(filepath.Join("private", strings.TrimPrefix(packageServiceDir, "/")))
+	dirfd, err := iokitOpenNoFollowDir(root, rel)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			fmt.Printf("package services left out: %s contains a symbolic link\n", packageServiceDir)
+		}
+		return nil
+	}
+	dirFile := os.NewFile(uintptr(dirfd), rel)
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		return nil
 	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	var out []*packageService
 	classes := map[string]string{}
 	for _, e := range entries {
@@ -194,7 +331,7 @@ func packageServices(root string) []*packageService {
 		if !strings.HasSuffix(name, ".plist") {
 			continue
 		}
-		svc, err := readPackageService(filepath.Join(dir, name))
+		svc, err := readPackageServiceAt(int(dirFile.Fd()), name)
 		if err != nil {
 			fmt.Printf("package service %s left out: %v\n", name, err)
 			continue
@@ -215,7 +352,6 @@ func packageServices(root string) []*packageService {
 // name, the ones fwprep disables on this kind of device. No other job is a package's to
 // change.
 func syncPackageServices(root string, enable bool) (map[string]bool, error) {
-	path := filepath.Join(root, packageServicesPath)
 	var want []byte
 	restored := map[string]bool{}
 	if enable {
@@ -242,27 +378,43 @@ func syncPackageServices(root string, enable bool) (map[string]bool, error) {
 			want = serializeRegistry(vDict{{"services", list}})
 		}
 	}
-	return restored, writePackageServices(path, want)
+	return restored, writePackageServices(root, want)
 }
 
-func writePackageServices(path string, want []byte) error {
-	have, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
+func writePackageServices(root string, want []byte) error {
+	dirRel := filepath.ToSlash(filepath.Dir(packageServicesPath))
+	base := filepath.Base(packageServicesPath)
+	cacheFD, err := iokitOpenNoFollowDir(root, dirRel)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if want == nil {
+			return nil
+		}
+		cacheFD, err = iokitMkdirNoFollow(root, dirRel)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(cacheFD)
+		return iokitWriteAtomicAt(cacheFD, base, want, 0o644)
+	}
+	defer unix.Close(cacheFD)
+	have, err := iokitReadRegularAt(cacheFD, base, packageServicesCacheMaxSize)
+	oversized := errors.Is(err, errPkgSvcTooLarge)
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !oversized {
 		return err
 	}
 	if want == nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return os.Remove(path)
+		return unix.Unlinkat(cacheFD, base, 0)
 	}
-	if err == nil && bytes.Equal(have, want) {
+	if err == nil && !oversized && bytes.Equal(have, want) {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return writeFileAtomic(path, want)
+	return iokitWriteAtomicAt(cacheFD, base, want, 0o644)
 }
 
 func restoredOnDemand(job map[string]any) bool {
@@ -278,9 +430,16 @@ func restoredOnDemand(job map[string]any) bool {
 // these jobs out of the firmware cache. Restore them from launchd.plist.orig
 // on demand, keeping their Mach services. Write only when the cache changes.
 func syncRestoredJobs(root string, restored map[string]bool) error {
-	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
-	raw, err := os.ReadFile(cachePath)
-	if os.IsNotExist(err) {
+	xpcFD, err := iokitOpenNoFollowDir(root, "System/Library/xpc")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open System/Library/xpc: %w", err)
+	}
+	defer unix.Close(xpcFD)
+	raw, err := iokitReadRegularAt(xpcFD, "launchd.plist", 0)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -289,8 +448,12 @@ func syncRestoredJobs(root string, restored map[string]bool) error {
 	// A cache without its .orig is the firmware's own, which pruneLaunchdCache has yet to
 	// keep as that and prune: nothing was brought back into it, and it is not to be changed
 	// before it is kept.
-	if _, err := os.Stat(cachePath + ".orig"); err != nil {
+	var origStat unix.Stat_t
+	if err := unix.Fstatat(xpcFD, "launchd.plist.orig", &origStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil
+	}
+	if origStat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("launchd.plist.orig is not a regular file")
 	}
 	disabled := map[string]bool{}
 	there := false
@@ -338,7 +501,7 @@ func syncRestoredJobs(root string, restored map[string]bool) error {
 		missing = missing || !have[label]
 	}
 	if missing {
-		origRaw, err := os.ReadFile(cachePath + ".orig")
+		origRaw, err := iokitReadRegularAt(xpcFD, "launchd.plist.orig", 0)
 		if err != nil {
 			return fmt.Errorf("read launchd.plist.orig: %w", err)
 		}
@@ -371,5 +534,5 @@ func syncRestoredJobs(root string, restored map[string]bool) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	return writeLaunchdCache(cachePath, out)
+	return iokitWriteAtomicAt(xpcFD, "launchd.plist", out, 0o644)
 }

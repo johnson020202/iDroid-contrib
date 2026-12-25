@@ -480,8 +480,18 @@ int clone_entry(char* src, char* dst, bool own, bool copy_acl, CloneScratch& scr
   } else if (S_ISDIR(st.st_mode)) {
     if (depth > 64) return d::ELOOP_;
     if (mkdir(dst, (st.st_mode & 07777) | 0700) != 0) return d::err(errno);
+    if (copy_acl) {
+      static_assert(sizeof scratch.value >= d::kAclMaxSize);
+      ssize_t alen = d::get_guest_acl(src, -1, false, scratch.value, d::kAclMaxSize);
+      if (alen > 0) {
+        if (int ae = d::set_guest_acl(dst, -1, false, scratch.value, static_cast<size_t>(alen))) {
+          rmdir(dst);
+          return ae;
+        }
+      }
+    }
     DIR* dir = opendir(src);
-    if (!dir) return d::err(errno);
+    if (!dir) { int e = d::err(errno); rmdir(dst); return e; }
     const size_t slen = strlen(src), dlen = strlen(dst);
     int e = 0;
     while (dirent* de = readdir(dir)) {
@@ -596,12 +606,12 @@ int clone_entry(char* src, char* dst, bool own, bool copy_acl, CloneScratch& scr
       int64_t sec = st.st_ctim.tv_sec, nsec = st.st_ctim.tv_nsec;
       d::get_guest_crtime(src, -1, false, &sec, &nsec);  // leaves them where none is recorded
       d::set_guest_crtime(dst, -1, sec, nsec, false);
-      if (copy_acl) {
+      if (copy_acl && S_ISREG(st.st_mode)) {
         static_assert(sizeof value >= d::kAclMaxSize);
         ssize_t alen = d::get_guest_acl(src, -1, false, value, d::kAclMaxSize);
         if (alen > 0) {
           if (int ae = d::set_guest_acl(dst, -1, false, value, static_cast<size_t>(alen))) {
-            if (S_ISREG(st.st_mode)) unlink(dst);
+            unlink(dst);
             return ae;
           }
         }

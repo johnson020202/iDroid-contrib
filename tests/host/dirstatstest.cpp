@@ -364,6 +364,27 @@ int main() {
               got_len == sizeof populated && memcmp(got, populated, sizeof populated) == 0,
           "clone_tree with CLONE_ACL copies ACL");
 
+    std::string acl_dir_host = std::string(root) + "/private/var/acl-dir";
+    check(mkdir(acl_dir_host.c_str(), 0755) == 0, "create dir for ACL clone checks");
+    int adfd = open(acl_dir_host.c_str(), O_RDONLY | O_DIRECTORY);
+    check(adfd >= 0 && set_acl_fd(adfd, populated, sizeof populated).err == 0,
+          "set ACL on directory for clone checks");
+    if (adfd >= 0) close(adfd);
+    char dsrc[path::kMax], ddst_plain[path::kMax], ddst_acl[path::kMax];
+    snprintf(dsrc, sizeof dsrc, "%s", acl_dir_host.c_str());
+    snprintf(ddst_plain, sizeof ddst_plain, "%s/private/var/acl-dir-plain", root);
+    snprintf(ddst_acl, sizeof ddst_acl, "%s/private/var/acl-dir-acl", root);
+    got_len = 999;
+    check(clone_tree(dsrc, ddst_plain, true) == 0 &&
+              get_acl_path("/private/var/acl-dir-plain", got, &got_len) && got_len == 0,
+          "clone_tree on dir without CLONE_ACL does not copy ACL");
+    got_len = 999;
+    memset(got, 0, sizeof got);
+    check(clone_tree(dsrc, ddst_acl, true, true) == 0 &&
+              get_acl_path("/private/var/acl-dir-acl", got, &got_len) &&
+              got_len == sizeof populated && memcmp(got, populated, sizeof populated) == 0,
+          "clone_tree on dir with CLONE_ACL copies ACL");
+
     got_len = 999;
     memset(got, 0, sizeof got);
     check(set_acl_fd(afd, empty_acl, sizeof empty_acl).err == 0 &&

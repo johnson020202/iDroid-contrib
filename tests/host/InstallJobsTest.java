@@ -425,14 +425,17 @@ public final class InstallJobsTest {
             check(resStore.list().get(0).stage.equals("waiting"));
 
             // recover() must not delete receipts through a symlinked .results directory.
-            InstallJobs.Job oldFinished = new InstallJobs.Job("20200101000000000-0000", "old.ipa");
+            InstallJobs.Job oldFinished = new InstallJobs.Job(
+                    "20200101-000000-000-00000000-0000-0000-0000-000000000000", "old.ipa");
             resStore.fail(oldFinished, null, "bad ZIP");
+            File oldJobRecord = new File(resHome, "root/private/var/idroid/install-jobs/" + oldFinished.id);
+            check(oldJobRecord.isFile());
             File victimReceipt = new File(fakeResults, oldFinished.id);
             write(victimReceipt, "installed\ndev.example.keep");
             for (int i = 0; i < 33; i++)
                 resStore.fail(new InstallJobs.Job(InstallJobs.newId(), "newer.ipa"), null, "bad ZIP");
             resStore.recover();
-            check(victimReceipt.isFile());
+            check(!oldJobRecord.exists() && victimReceipt.isFile());
 
             // recover() must not discard staging or modify jobs through a symlinked inbox.
             File symInboxHome = new File(hardHome, "sym-inbox");

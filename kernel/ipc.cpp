@@ -3747,8 +3747,9 @@ int port_destruct(uint32_t name, int32_t srdelta, uint64_t) {
   }
   e->recv = false;
   if (port_alive(id, id_gen)) kill_port(id);
-  if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
+  const bool should_free = !e->send_urefs && !e->sonce && !e->dead_urefs;
   if (deferred_ns) notify(deferred_ns, 70 /*MACH_NOTIFY_NO_SENDERS*/, deferred_mscount);
+  if (should_free) free_name(name);
   return 0;
 }
 

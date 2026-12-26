@@ -5139,6 +5139,24 @@ int main(int argc, char** argv) {
     p = ipc::port_allocate(1);
     check(p != 0 && ipc::port_destruct(p, INT32_MIN, 0) == 0,
           "port_destruct: INT32_MIN srdelta does not overflow");
+
+    // Case D: port_destruct with NO_SENDERS + DEAD_NAME delivers NO_SENDERS (70) before
+    // PORT_DELETED (65), matching port_destroy.
+    p = ipc::port_allocate(1);
+    np = ipc::port_allocate(1);
+    prev = 0;
+    id1 = id2 = 0;
+    check(p != 0 && np != 0 &&
+              ipc::port_insert_right(p, p, 20 /*MAKE_SEND*/) == 0 &&
+              ipc::port_request_notification(p, 70 /*NO_SENDERS*/, 0, np, 21, &prev) == 0 &&
+              ipc::port_request_notification(p, 72 /*DEAD_NAME*/, 0, np, 21, &prev) == 0 &&
+              ipc::port_destruct(p, -1, 0) == 0,
+          "port_destruct order: destroy with NO_SENDERS and DEAD_NAME armed");
+    got1 = recv_id_and_port(np, &id1, nullptr);
+    got2 = recv_id_and_port(np, &id2, nullptr);
+    check(got1 && id1 == 70 && got2 && id2 == 65,
+          "port_destruct order: NO_SENDERS precedes PORT_DELETED");
+    ipc::port_destroy(ipc::current_task(), np);
   }
 
   if (failures) {

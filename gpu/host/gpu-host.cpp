@@ -932,6 +932,13 @@ class Host {
 
   // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
   void dump() {
+    uint64_t raised = 0;
+    {
+      std::lock_guard<std::mutex> irq(irq_lock_);
+      raised = raised_;
+    }
+    // Keep each lock scoped independently: post_present() and surface_block() take
+    // present_lock_ / surface_lock_ before post_lock_ and lock_.
     {
       std::lock_guard<std::mutex> hold(lock_);
       say("display: context %u, queue %#llx, %zu event ports", display_context_,
@@ -941,16 +948,15 @@ class Host {
           say("  event port %llu:%s display event %#llx value %llu", (unsigned long long)name,
               e.exported ? "" : " not exported,", (unsigned long long)e.display_obj,
               (unsigned long long)e.value);
+      say("control ring: posted %llu taken by the host %llu (idle %u); answers %llu taken %llu (armed %u); raised %llu",
+          (unsigned long long)load64(ring0_submit() + kProducer), (unsigned long long)load64(ring0_submit() + kConsumer),
+          load32(ring0_submit() + kConsumerIdle), (unsigned long long)load64(ring0_complete() + kProducer),
+          (unsigned long long)load64(ring0_complete() + kConsumer), load32(ring0_complete() + kArmed),
+          (unsigned long long)raised);
+      for (const auto& [seqno, w] : waiters_)
+        say("  control message %llu (type %u) waits for its answer (type %u)", (unsigned long long)seqno,
+            w.sent_type, w.type);
     }
-    std::lock_guard<std::mutex> hold(lock_);
-    say("control ring: posted %llu taken by the host %llu (idle %u); answers %llu taken %llu (armed %u); raised %llu",
-        (unsigned long long)load64(ring0_submit() + kProducer), (unsigned long long)load64(ring0_submit() + kConsumer),
-        load32(ring0_submit() + kConsumerIdle), (unsigned long long)load64(ring0_complete() + kProducer),
-        (unsigned long long)load64(ring0_complete() + kConsumer), load32(ring0_complete() + kArmed),
-        (unsigned long long)raised_);
-    for (const auto& [seqno, w] : waiters_)
-      say("  control message %llu (type %u) waits for its answer (type %u)", (unsigned long long)seqno,
-          w.sent_type, w.type);
     {
       std::lock_guard<std::mutex> presents(present_lock_);
       for (const auto& [seqno, surface] : presents_)
@@ -971,6 +977,7 @@ class Host {
             b.making ? ", making" : "", b.releasing ? ", releasing" : "", b.written ? ", written" : "",
             b.writes.size());
     }
+    std::lock_guard<std::mutex> hold(lock_);
     for (auto& [id, c] : clients_) {
       say("client %llu (%s): context %llu, %zu queues, %d calls in flight, wakes %llu%s", (unsigned long long)id,
           c->name.c_str(), (unsigned long long)c->context, c->queues.size(), c->calls,

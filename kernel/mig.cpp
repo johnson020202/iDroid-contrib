@@ -1965,7 +1965,15 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_mach_port_get_context_from_user: {
       // (name) -> context (this task's own ports: another task's names are other ports here)
-      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 4) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
@@ -1976,7 +1984,15 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_mach_port_set_context: {
       // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
-      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 12) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }

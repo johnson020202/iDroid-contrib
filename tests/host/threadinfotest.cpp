@@ -186,8 +186,26 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
   return port_destroy_rc;
 }
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
-int port_get_context(uint32_t, uint64_t*) { return 4; }
-int port_set_context(uint32_t, uint64_t) { return 0; }
+static int get_ctx_calls = 0;
+static int set_ctx_calls = 0;
+static uint32_t last_ctx_name = 0;
+static uint64_t saved_ctx_val = 0;
+static uint32_t ctx_ok_name = 0;
+int port_get_context(uint32_t name, uint64_t* out) {
+  ++get_ctx_calls;
+  last_ctx_name = name;
+  if (ctx_ok_name && name == ctx_ok_name) {
+    *out = saved_ctx_val;
+    return 0;
+  }
+  return 4;
+}
+int port_set_context(uint32_t name, uint64_t val) {
+  ++set_ctx_calls;
+  last_ctx_name = name;
+  if (ctx_ok_name && name == ctx_ok_name) saved_ctx_val = val;
+  return 0;
+}
 int port_peek(int, int32_t, uint32_t, uint32_t, uint32_t*, uint32_t*, int32_t*, uint8_t*, uint32_t*) { return 5; }
 static int set_attr_calls = 0;
 static uint32_t set_attr_name = 0, set_attr_cnt = 0;
@@ -2638,6 +2656,129 @@ int main() {
             "concurrent thread_retire and ThreadHost reuse stay safe under suspend/get_state/info");
     }
     ipc::owned_thread = 0;
+  }
+
+  // mach_port_get_context_from_user (MIG 3228) / mach_port_set_context (MIG 3229):
+  // require a simple message of exact size and a task control port for the calling task.
+  {
+    auto call_get_ctx = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t data_size,
+                           uint32_t name, int32_t* out_ret, uint64_t* out_ctx) {
+      uint8_t body[16] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &name, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + 8 + data_size;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3228;  // MIG_mach_port_get_context_from_user
+      rq.body = body;
+      rq.kobj_data = kdata;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(out_ret, reply + 32, 4);
+      if (*out_ret == 0 && out_ctx && rsize >= 44) memcpy(out_ctx, reply + 36, 8);
+      return true;
+    };
+    auto call_set_ctx = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t data_size,
+                           uint32_t name, uint64_t val, int32_t* out_ret) {
+      uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &name, 4);
+      memcpy(body + 12, &val, 8);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + 8 + data_size;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3229;  // MIG_mach_port_set_context
+      rq.body = body;
+      rq.kobj_data = kdata;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(out_ret, reply + 32, 4);
+      return true;
+    };
+
+    constexpr uint32_t kPort = 0x4403;
+    constexpr uint64_t kVal = 0x123456789abcdef0ull;
+    constexpr uint32_t kComplex = 0x80000000u;
+    ipc::ctx_ok_name = kPort;
+    ipc::get_ctx_calls = 0;
+    ipc::set_ctx_calls = 0;
+    ipc::last_ctx_name = 0;
+    ipc::saved_ctx_val = 0;
+
+    int32_t ret = -1;
+    uint64_t got = 0;
+    check(call_set_ctx(mig::Kobj::kTask, 0, 0, 12, kPort, kVal, &ret) && ret == 0 &&
+              ipc::set_ctx_calls == 1 && ipc::saved_ctx_val == kVal,
+          "mach_port_set_context succeeds on current task port");
+    check(call_get_ctx(mig::Kobj::kTask, 0, 0, 4, kPort, &ret, &got) && ret == 0 &&
+              ipc::get_ctx_calls == 1 && got == kVal,
+          "mach_port_get_context succeeds on current task port");
+
+    int before_get = ipc::get_ctx_calls;
+    int before_set = ipc::set_ctx_calls;
+    for (mig::Kobj bad : {mig::Kobj::kHost, mig::Kobj::kThread, mig::Kobj::kClock, mig::Kobj::kMemEntry}) {
+      before_get = ipc::get_ctx_calls;
+      before_set = ipc::set_ctx_calls;
+      ret = -1;
+      check(call_get_ctx(bad, 0, 0, 4, kPort, &ret, &got) && ret == 16 &&
+                ipc::get_ctx_calls == before_get,
+            "mach_port_get_context rejects non-task port with KERN_INVALID_TASK");
+      ret = -1;
+      check(call_set_ctx(bad, 0, 0, 12, kPort, 0xbad0ull, &ret) && ret == 16 &&
+                ipc::set_ctx_calls == before_set && ipc::saved_ctx_val == kVal,
+            "mach_port_set_context rejects non-task port with KERN_INVALID_TASK");
+    }
+
+    before_get = ipc::get_ctx_calls;
+    before_set = ipc::set_ctx_calls;
+    ret = -1;
+    check(call_get_ctx(mig::Kobj::kTask, 1, 0, 4, kPort, &ret, &got) && ret == 4 &&
+              ipc::get_ctx_calls == before_get,
+          "mach_port_get_context rejects foreign task with KERN_INVALID_ARGUMENT");
+    ret = -1;
+    check(call_set_ctx(mig::Kobj::kTask, 1, 0, 12, kPort, 0xbad1ull, &ret) && ret == 4 &&
+              ipc::set_ctx_calls == before_set && ipc::saved_ctx_val == kVal,
+          "mach_port_set_context rejects foreign task with KERN_INVALID_ARGUMENT");
+
+    for (uint32_t bad_sz : {0u, 3u, 8u}) {
+      before_get = ipc::get_ctx_calls;
+      ret = -1;
+      check(call_get_ctx(mig::Kobj::kTask, 0, 0, bad_sz, kPort, &ret, &got) && ret == -304 &&
+                ipc::get_ctx_calls == before_get,
+            "mach_port_get_context rejects wrong payload size with MIG_BAD_ARGUMENTS");
+    }
+    before_get = ipc::get_ctx_calls;
+    ret = -1;
+    check(call_get_ctx(mig::Kobj::kTask, 0, kComplex, 4, kPort, &ret, &got) && ret == -304 &&
+              ipc::get_ctx_calls == before_get,
+          "mach_port_get_context rejects complex message with MIG_BAD_ARGUMENTS");
+
+    for (uint32_t bad_sz : {0u, 8u, 16u}) {
+      before_set = ipc::set_ctx_calls;
+      ret = -1;
+      check(call_set_ctx(mig::Kobj::kTask, 0, 0, bad_sz, kPort, 0xbad2ull, &ret) && ret == -304 &&
+                ipc::set_ctx_calls == before_set,
+            "mach_port_set_context rejects wrong payload size with MIG_BAD_ARGUMENTS");
+    }
+    before_set = ipc::set_ctx_calls;
+    ret = -1;
+    check(call_set_ctx(mig::Kobj::kTask, 0, kComplex, 12, kPort, 0xbad3ull, &ret) && ret == -304 &&
+              ipc::set_ctx_calls == before_set,
+          "mach_port_set_context rejects complex message with MIG_BAD_ARGUMENTS");
+
+    ipc::ctx_ok_name = 0;
   }
 
   printf(failures ? "FAILED\n" : "done\n");

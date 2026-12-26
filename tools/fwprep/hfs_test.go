@@ -777,3 +777,75 @@ func TestHFSFileLinkToFolder(t *testing.T) {
 		t.Errorf("unpacked %v, %v", entries, err)
 	}
 }
+
+// HFS+ stores POSIX ':' in filenames as '/' in the catalog B-tree (TN1150).
+// appHFSVolume.readCatalog must translate '/' back to ':' via hfsName so mac-apps
+// accepts valid HFS+ app bundles containing ':' in entry names.
+func TestAppHFSCatalogTranslatesSlashToColon(t *testing.T) {
+	be := binary.BigEndian
+	const block, node = 512, 4096
+	disk := make([]byte, 2*node)
+	head, leaf := disk[:node], disk[node:]
+	head[8] = 1 // kBTHeaderNode
+	be.PutUint32(head[20:], 4)
+	be.PutUint32(head[24:], 1)
+	be.PutUint32(head[28:], 1)
+	be.PutUint16(head[32:], node)
+	be.PutUint32(head[36:], 2)
+	leaf[8] = 0xff // kBTLeafNode
+	at := 14
+	records := []struct {
+		parent, id uint32
+		name       string
+		folder     bool
+	}{
+		{1, 2, "Vol", true},
+		{2, 16, "Demo.app", true},
+		{16, 17, "sub/dir", true},
+		{16, 18, "Info/plist", false},
+	}
+	be.PutUint16(leaf[10:], uint16(len(records)))
+	for i, r := range records {
+		units := utf16BE(r.name)
+		be.PutUint16(leaf[node-2*(i+1):], uint16(at))
+		be.PutUint16(leaf[at:], uint16(6+len(units)))
+		be.PutUint32(leaf[at+2:], r.parent)
+		be.PutUint16(leaf[at+6:], uint16(len(units)/2))
+		copy(leaf[at+8:], units)
+		data := leaf[at+8+len(units):]
+		if r.folder {
+			be.PutUint16(data[0:], 1)
+			be.PutUint32(data[8:], r.id)
+			at += 8 + len(units) + 88
+		} else {
+			be.PutUint16(data[0:], 2)
+			be.PutUint32(data[8:], r.id)
+			be.PutUint16(data[42:], 0o100644)
+			at += 8 + len(units) + 248
+		}
+	}
+	be.PutUint16(leaf[node-2*(len(records)+1):], uint16(at))
+
+	v := &appHFSVolume{
+		hfsVolume: hfsVolume{disk: bytes.NewReader(disk), blockSize: block, total: uint32(len(disk) / block)},
+		children:  make(map[uint64][]apfs.Entry),
+		files:     make(map[uint64][]byte),
+	}
+	cat := &hfsFork{v: &v.hfsVolume, size: int64(len(disk)), extents: []hfsExtent{{start: 0, count: uint32(len(disk) / block)}}}
+	if err := v.readCatalog(cat); err != nil {
+		t.Fatalf("readCatalog: %v", err)
+	}
+	entries := v.children[16]
+	if len(entries) != 2 {
+		t.Fatalf("got %d entries under Demo.app, want 2: %+v", len(entries), entries)
+	}
+	want := []string{"sub:dir", "Info:plist"}
+	for i, w := range want {
+		if entries[i].Name != w {
+			t.Errorf("entry[%d].Name = %q, want %q", i, entries[i].Name, w)
+		}
+		if !dmgName(entries[i].Name) {
+			t.Errorf("dmgName(%q) = false, want true", entries[i].Name)
+		}
+	}
+}

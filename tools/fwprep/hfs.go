@@ -1288,11 +1288,7 @@ func (v *appHFSVolume) readCatalog(cat *hfsFork) error {
 				return errHFS
 			}
 			ids[id] = true
-			units := make([]uint16, chars)
-			for j := range units {
-				units[j] = be.Uint16(rec[8+2*j:])
-			}
-			item := apfs.Entry{ID: uint64(id), Name: string(utf16.Decode(units)), Type: uint16(types.DT_DIR)}
+			item := apfs.Entry{ID: uint64(id), Name: hfsName(rec[8 : 8+chars*2]), Type: uint16(types.DT_DIR)}
 			if kind == 2 {
 				// The high nibble of fileMode uses BSD's directory entry types.
 				item.Type = be.Uint16(entry[42:]) >> 12

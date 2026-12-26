@@ -812,7 +812,10 @@ func copyUserXattrs(srcFd, dstFd int) error {
 			if name == "user.idroid.owner" {
 				return fmt.Errorf("read %s: %w", name, err)
 			}
-			continue
+			if err == unix.E2BIG || err == unix.ENOSPC || err == unix.ERANGE {
+				continue
+			}
+			return fmt.Errorf("read %s: %w", name, err)
 		}
 		if err := unix.Fsetxattr(dstFd, name, val, 0); err != nil {
 			if name == "user.idroid.owner" {

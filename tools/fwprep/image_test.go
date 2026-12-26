@@ -555,14 +555,26 @@ func TestLinkOrCopyFallbackPreservesXattrsModeAndMtime(t *testing.T) {
 		t.Fatalf("copied mtime = %v, want %v", info.ModTime(), wantTime)
 	}
 	var buf [64]byte
-	if n, err := unix.Getxattr(dst, "user.idroid.owner", buf[:]); err != nil || !bytes.Equal(buf[:n], owner[:]) {
-		t.Fatalf("user.idroid.owner = %x (err=%v), want %x", buf[:n], err, owner)
+	n, err := unix.Getxattr(dst, "user.idroid.owner", buf[:])
+	if err != nil {
+		t.Fatalf("get user.idroid.owner: %v", err)
 	}
-	if n, err := unix.Getxattr(dst, "user.idroid.mode", buf[:]); err != nil || !bytes.Equal(buf[:n], wantMode[:]) {
-		t.Fatalf("user.idroid.mode = %x (err=%v), want %x", buf[:n], err, wantMode)
+	if !bytes.Equal(buf[:n], owner[:]) {
+		t.Fatalf("user.idroid.owner = %x, want %x", buf[:n], owner)
 	}
-	if n, err := unix.Getxattr(dst, "user.com.apple.FinderInfo", buf[:]); err != nil || string(buf[:n]) != "finder-info" {
-		t.Fatalf("user.com.apple.FinderInfo = %q (err=%v), want finder-info", buf[:n], err)
+	n, err = unix.Getxattr(dst, "user.idroid.mode", buf[:])
+	if err != nil {
+		t.Fatalf("get user.idroid.mode: %v", err)
+	}
+	if !bytes.Equal(buf[:n], wantMode[:]) {
+		t.Fatalf("user.idroid.mode = %x, want %x", buf[:n], wantMode)
+	}
+	n, err = unix.Getxattr(dst, "user.com.apple.FinderInfo", buf[:])
+	if err != nil {
+		t.Fatalf("get user.com.apple.FinderInfo: %v", err)
+	}
+	if string(buf[:n]) != "finder-info" {
+		t.Fatalf("user.com.apple.FinderInfo = %q, want finder-info", buf[:n])
 	}
 	if n, err := unix.Getxattr(dst, "user.empty", buf[:]); err != nil || n != 0 {
 		t.Fatalf("user.empty = %d bytes (err=%v), want 0", n, err)

@@ -1920,6 +1920,165 @@ int main() {
           gpu::g_during_lock = {};
           check(locked && during && during != at && allocate_range() == at,
                 "an in-flight lock keeps its RAM range until the trap returns");
+
+          // In-flight cpu_reads and cpu_writes must also retain the global surface
+          // so a concurrent final trap(5) cannot recycle its RAM range underneath them.
+          auto check_cpu_access_pins_ram = [&](const char* label, void (*op)(uint32_t)) {
+            std::vector<uint8_t> made;
+            if (iosurface::method(0, {}, "", &p, out, made) != 0 || made.size() < 0x28) {
+              check(false, label);
+              return;
+            }
+            uint64_t cpixels = 0, calloc = 0, cat = 0, cbytes = 0;
+            uint32_t cid = 0;
+            memcpy(&cpixels, made.data(), 8);
+            memcpy(&cid, made.data() + 0x18, 4);
+            memcpy(&calloc, made.data() + 0x20, 8);
+            if (!iosurface::pages_for_gpu(cid, cpixels, calloc, &cat, &cbytes)) {
+              const uint64_t rel[6] = {cid};
+              iosurface::trap(5, rel);
+              check(false, label);
+              return;
+            }
+            iosurface::unhold(cid);
+            const uint64_t rel[6] = {cid};
+            uint64_t reused = 0;
+            bool called = false;
+            gpu::g_during_lock = [&] {
+              called = true;
+              std::thread releaser([&] {
+                if (!iosurface::trap(5, rel)) reused = allocate_range();
+              });
+              releaser.join();
+            };
+            alarm(30);
+            op(cid);
+            alarm(0);
+            gpu::g_during_lock = {};
+            check(called && reused && reused != cat && allocate_range() == cat, label);
+          };
+          check_cpu_access_pins_ram("an in-flight cpu_writes keeps its RAM range until return",
+                                    iosurface::cpu_writes);
+          check_cpu_access_pins_ram("an in-flight cpu_reads keeps its RAM range until return",
+                                    iosurface::cpu_reads);
+
+          // method(27) waiting on a contended KV stripe must retain the global surface
+          // so a concurrent final trap(5) cannot clear and recycle its RAM range before
+          // it wakes up and writes bulk attachments / empty-dict metadata.
+          {
+            const char* label = "method(27) waiting on a contended KV stripe keeps its RAM range";
+            std::vector<uint8_t> holder_made;
+            if (iosurface::method(0, {}, "", &p, out, holder_made) != 0 || holder_made.size() < 0x1c) {
+              check(false, label);
+            } else {
+              uint32_t holder_id = 0;
+              memcpy(&holder_id, holder_made.data() + 0x18, 4);
+              uint32_t target_id = 0;
+              uint64_t target_at = 0;
+              for (int attempt = 0; attempt < 128; ++attempt) {
+                std::vector<uint8_t> cand_made;
+                if (iosurface::method(0, {}, "", &p, out, cand_made) != 0 || cand_made.size() < 0x28) break;
+                uint64_t cpixels = 0, coff = 0;
+                uint32_t cid = 0;
+                memcpy(&cpixels, cand_made.data(), 8);
+                memcpy(&cid, cand_made.data() + 0x18, 4);
+                bool ok = iosurface::ram_pixels(cid, cpixels, 1, &coff);
+                if (ok && ((cid ^ holder_id) & 63) == 0) {
+                  target_id = cid;
+                  target_at = coff;
+                  break;
+                }
+                const uint64_t rel_c[6] = {cid};
+                iosurface::trap(5, rel_c);
+              }
+              if (!target_id || !target_at) {
+                check(false, label);
+              } else {
+                char fifo_path[320];
+                snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, holder_id);
+                unlink(fifo_path);
+                if (make_fifo(fifo_path, label)) {
+                  alarm(30);
+                  struct KvArg {
+                    uint32_t sel;
+                    std::string arg;
+                    std::atomic<bool> done{false};
+                    int32_t rc = -1;
+                  };
+                  KvArg hold_arg{10, make_key_arg(holder_id, "AnyKey")};
+                  std::string bulk_in(0xa0, '\0');
+                  const uint64_t have = iosurface::kBulkAttachments;
+                  const uint64_t changed = 0x4000 | 0x8;
+                  memset(bulk_in.data(), 1, have);
+                  memcpy(bulk_in.data() + 0x88, &have, 8);
+                  memcpy(bulk_in.data() + 0x90, &changed, 8);
+                  memcpy(bulk_in.data() + 0x98, &target_id, 4);
+                  KvArg bulk_arg{27, bulk_in};
+                  auto run_method = +[](void* vp) -> void* {
+                    auto* a = static_cast<KvArg*>(vp);
+                    std::vector<uint64_t> lo;
+                    std::vector<uint8_t> rep;
+                    a->rc = iosurface::method(a->sel, {}, a->arg, nullptr, lo, rep);
+                    a->done.store(true, std::memory_order_release);
+                    return nullptr;
+                  };
+                  const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_relaxed);
+                  pthread_t hold_th{}, bulk_th{};
+                  bool hold_started = pthread_create(&hold_th, nullptr, run_method, &hold_arg) == 0;
+                  bool entered_kv = false;
+                  if (hold_started) {
+                    for (int i = 0; i < 2000; ++i) {
+                      if (shm::g_lock_acquires.load(std::memory_order_relaxed) >= base_acq + 2 &&
+                          shm::g_locks_held.load(std::memory_order_relaxed) >= 1) {
+                        entered_kv = true;
+                        break;
+                      }
+                      usleep(1000);
+                    }
+                    usleep(5000);
+                  }
+                  const uint64_t pre_bulk_acq = shm::g_lock_acquires.load(std::memory_order_relaxed);
+                  bool bulk_started = entered_kv && pthread_create(&bulk_th, nullptr, run_method, &bulk_arg) == 0;
+                  bool bulk_pinned = false;
+                  if (bulk_started) {
+                    for (int i = 0; i < 2000; ++i) {
+                      if (shm::g_quiesce_active.load(std::memory_order_relaxed) >= 2 &&
+                          shm::g_lock_acquires.load(std::memory_order_relaxed) >= pre_bulk_acq + 1 &&
+                          shm::g_locks_held.load(std::memory_order_relaxed) == 1) {
+                        bulk_pinned = true;
+                        break;
+                      }
+                      usleep(1000);
+                    }
+                    usleep(5000);
+                  }
+                  uint64_t reused = 0;
+                  bool released = false;
+                  if (bulk_pinned && !bulk_arg.done.load(std::memory_order_acquire)) {
+                    const uint64_t rel_t[6] = {target_id};
+                    released = !iosurface::trap(5, rel_t);
+                    if (released) reused = allocate_range();
+                  }
+                  const bool unblocked = unblock_fifo(fifo_path);
+                  if (bulk_started) pthread_join(bulk_th, nullptr);
+                  if (hold_started) pthread_join(hold_th, nullptr);
+                  alarm(0);
+                  check(bulk_pinned && released && reused && reused != target_at && unblocked &&
+                            bulk_arg.rc == 0 && allocate_range() == target_at,
+                        label);
+                  if (!released) {
+                    const uint64_t rel_t[6] = {target_id};
+                    iosurface::trap(5, rel_t);
+                  }
+                } else {
+                  const uint64_t rel_t[6] = {target_id};
+                  iosurface::trap(5, rel_t);
+                }
+              }
+              const uint64_t rel_h[6] = {holder_id};
+              iosurface::trap(5, rel_h);
+            }
+          }
         }
         // A buffer deallocator can run after the final CPU release. The
         // first range must stay reserved until the host acknowledges it.

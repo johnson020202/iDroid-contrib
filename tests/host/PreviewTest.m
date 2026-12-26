@@ -140,8 +140,15 @@ int main(void) {
                                                          error:nil]);
     NSData *plist = samplePlist();
     NSData *icon = [@"FAKEPNG" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *stale = [@"STALEPNG" dataUsingEncoding:NSUTF8StringEncoding];
     NSData *wrong = [@"WRONGPNG" dataUsingEncoding:NSUTF8StringEncoding];
 
+    checkIconCase(dir, @"canonical-icon",
+                  @[
+                    @[@"Payload/Demo.app/AppIcon60x60@3x.png", icon],
+                    @[@"Payload/Demo.app/Info.plist", plist],
+                  ],
+                  icon);
     checkIconCase(dir, @"dot-segment",
                   @[
                     @[@"Payload/Demo.app/./AppIcon60x60@3x.png", icon],
@@ -166,6 +173,20 @@ int main(void) {
                     @[@"./Payload/Demo.app/Info.plist", plist],
                   ],
                   icon);
+    checkIconCase(dir, @"duplicate-mixed-alias-last-wins",
+                  @[
+                    @[@"Payload/Demo.app/Assets/../AppIcon60x60@3x.png", stale],
+                    @[@"Payload/Demo.app/AppIcon60x60@3x.png", icon],
+                    @[@"Payload/Demo.app/Info.plist", plist],
+                  ],
+                  icon);
+    checkIconCase(dir, @"duplicate-canonical-then-dot-alias-last-wins",
+                  @[
+                    @[@"Payload/Demo.app/AppIcon60x60@3x.png", stale],
+                    @[@"./Payload/Demo.app/./AppIcon60x60@3x.png", icon],
+                    @[@"Payload/Demo.app/Info.plist", plist],
+                  ],
+                  icon);
     checkIconCase(dir, @"reject-other-app-via-dotdot",
                   @[
                     @[@"Payload/Demo.app/../Other.app/AppIcon60x60@3x.png", wrong],
@@ -181,6 +202,12 @@ int main(void) {
     checkIconCase(dir, @"reject-non-payload",
                   @[
                     @[@"__MACOSX/Payload/Demo.app/AppIcon60x60@3x.png", wrong],
+                    @[@"Payload/Demo.app/Info.plist", plist],
+                  ],
+                  nil);
+    checkIconCase(dir, @"reject-unlisted-png",
+                  @[
+                    @[@"Payload/Demo.app/Unlisted.png", wrong],
                     @[@"Payload/Demo.app/Info.plist", plist],
                   ],
                   nil);

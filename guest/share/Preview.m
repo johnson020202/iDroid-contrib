@@ -91,10 +91,9 @@ NSDictionary *packagePreview(NSString *path, BOOL *ambiguous) {
       }
       if (![name hasSuffix:@".png"] || ![name.stringByDeletingLastPathComponent isEqual:folder]) continue;
       NSUInteger index = [names indexOfObject:name.lastPathComponent];
-      if (index >= best) continue;
+      if (index == NSNotFound || index > best) continue;
       NSData *data = readMember(a, entry, 4 << 20);
       if (data) { icon = data; best = index; }
-      if (best == 0) break;
     }
     archive_read_free(a);
     if (!info) break;

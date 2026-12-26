@@ -499,3 +499,72 @@ func TestExtractAPFSSafety(t *testing.T) {
 		t.Fatal("expected error for negative APFS file size")
 	}
 }
+
+func TestLinkOrCopyFallbackPreservesXattrsModeAndMtime(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "first")
+	dst := filepath.Join(dir, "second")
+	if err := os.WriteFile(src, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var owner [8]byte
+	binary.LittleEndian.PutUint32(owner[0:4], 0)
+	binary.LittleEndian.PutUint32(owner[4:8], 80)
+	var wantMode [2]byte
+	binary.LittleEndian.PutUint16(wantMode[:], 0o444)
+	if err := unix.Setxattr(src, "user.idroid.owner", owner[:], 0); err != nil {
+		if err == unix.ENOTSUP || err == unix.EOPNOTSUPP {
+			t.Skip("filesystem does not support user xattrs")
+		}
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(src, "user.idroid.mode", wantMode[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(src, "user.com.apple.FinderInfo", []byte("finder-info"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(src, "user.empty", []byte{}, 0); err != nil {
+		t.Fatal(err)
+	}
+	wantTime := time.Unix(1700000000, 0)
+	if err := os.Chtimes(src, wantTime, wantTime); err != nil {
+		t.Fatal(err)
+	}
+	// Read-only mode verifies Fsetxattr runs before Chmod on Linux/Android.
+	if err := os.Chmod(src, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	denyLink := func(string, string) error { return syscall.EACCES }
+	if err := linkOrCopyWith(src, dst, denyLink); err != nil {
+		t.Fatalf("linkOrCopyWith fallback failed: %v", err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil || string(data) != "payload" {
+		t.Fatalf("copied data = %q, err = %v; want payload", data, err)
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o444 {
+		t.Fatalf("copied mode = %#o, want 0444", info.Mode().Perm())
+	}
+	if !info.ModTime().Equal(wantTime) {
+		t.Fatalf("copied mtime = %v, want %v", info.ModTime(), wantTime)
+	}
+	var buf [64]byte
+	if n, err := unix.Getxattr(dst, "user.idroid.owner", buf[:]); err != nil || !bytes.Equal(buf[:n], owner[:]) {
+		t.Fatalf("user.idroid.owner = %x (err=%v), want %x", buf[:n], err, owner)
+	}
+	if n, err := unix.Getxattr(dst, "user.idroid.mode", buf[:]); err != nil || !bytes.Equal(buf[:n], wantMode[:]) {
+		t.Fatalf("user.idroid.mode = %x (err=%v), want %x", buf[:n], err, wantMode)
+	}
+	if n, err := unix.Getxattr(dst, "user.com.apple.FinderInfo", buf[:]); err != nil || string(buf[:n]) != "finder-info" {
+		t.Fatalf("user.com.apple.FinderInfo = %q (err=%v), want finder-info", buf[:n], err)
+	}
+	if n, err := unix.Getxattr(dst, "user.empty", buf[:]); err != nil || n != 0 {
+		t.Fatalf("user.empty = %d bytes (err=%v), want 0", n, err)
+	}
+}

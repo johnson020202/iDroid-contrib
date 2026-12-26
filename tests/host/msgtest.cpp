@@ -5056,6 +5056,91 @@ int main(int argc, char** argv) {
     }
   }
 
+  // mk_timer_destroy() follows port_destroy semantics, and port_destruct() orders
+  // PORT_DESTROYED before NO_SENDERS while handling INT32_MIN srdelta without UB.
+  {
+    auto recv_id_and_port = [](uint32_t port, uint32_t* out_id, uint32_t* out_moved_recv) -> bool {
+      uint8_t buf[128] = {};
+      uint32_t got = 0;
+      if (ipc::receive_into(port, 2 /*RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(buf), sizeof buf, &got) != 0)
+        return false;
+      memcpy(out_id, buf + 20, 4);
+      uint32_t bits = 0;
+      memcpy(&bits, buf, 4);
+      if ((bits & 0x80000000u) && got >= 40 && out_moved_recv) {
+        memcpy(out_moved_recv, buf + 28, 4);
+      } else if (out_moved_recv) {
+        *out_moved_recv = 0;
+      }
+      return true;
+    };
+
+    // Case A: mk_timer_destroy with PORT_DESTROYED + NO_SENDERS + send + send-once.
+    uint32_t t = ipc::mk_timer_create();
+    uint32_t np = ipc::port_allocate(1);
+    uint32_t prev = 0, id1 = 0, id2 = 0, id3 = 0, rescued = 0, type = 0;
+    int32_t st[10] = {};
+    check(t != 0 && np != 0 &&
+              ipc::port_insert_right(t, t, 20 /*MAKE_SEND*/) == 0 &&
+              ipc::port_insert_right(t, t, 21 /*MAKE_SEND_ONCE*/) == 0 &&
+              ipc::port_request_notification(t, 69 /*PORT_DESTROYED*/, 0, np, 21, &prev) == 0 &&
+              ipc::port_request_notification(t, 70 /*NO_SENDERS*/, 0, np, 21, &prev) == 0,
+          "mk_timer_destroy rescue: setup");
+    check(ipc::mk_timer_destroy(t) == 0, "mk_timer_destroy rescue: destroy returns 0");
+    check(ipc::port_type(t, &type) == 15 /*KERN_INVALID_NAME*/,
+          "mk_timer_destroy rescue: original name released");
+    bool got1 = recv_id_and_port(np, &id1, &rescued);
+    bool got2 = recv_id_and_port(np, &id2, nullptr);
+    bool got3 = rescued != 0 && recv_id_and_port(rescued, &id3, nullptr);
+    check(got1 && id1 == 69 && rescued != 0,
+          "mk_timer_destroy rescue: PORT_DESTROYED arrives first with rescued port");
+    check(got2 && id2 == 70, "mk_timer_destroy rescue: NO_SENDERS delivered");
+    check(got3 && id3 == 71, "mk_timer_destroy rescue: SEND_ONCE delivered");
+    uint32_t cnt = 10;
+    check(rescued != 0 &&
+              guest_port_get_attributes(rescued, 2 /*MACH_PORT_RECEIVE_STATUS*/, st, &cnt) == 0 &&
+              cnt == 10 && st[6] == 0,
+          "mk_timer_destroy rescue: rescued port has no leaked srights");
+    if (rescued) ipc::port_destroy(ipc::current_task(), rescued);
+    ipc::port_destroy(ipc::current_task(), np);
+
+    // Case B: mk_timer_destroy with DEAD_NAME emits PORT_DELETED (65) instead of DEAD_NAME (72).
+    t = ipc::mk_timer_create();
+    np = ipc::port_allocate(1);
+    prev = 0;
+    id1 = 0;
+    check(t != 0 && np != 0 &&
+              ipc::port_insert_right(t, t, 20 /*MAKE_SEND*/) == 0 &&
+              ipc::port_request_notification(t, 72 /*DEAD_NAME*/, 0, np, 21, &prev) == 0 &&
+              ipc::mk_timer_destroy(t) == 0 &&
+              ipc::port_type(t, &type) == 15 /*KERN_INVALID_NAME*/ &&
+              recv_id_and_port(np, &id1, nullptr) && id1 == 65,
+          "mk_timer_destroy: DEAD_NAME becomes PORT_DELETED and removes name");
+    ipc::port_destroy(ipc::current_task(), np);
+
+    // Case C: port_destruct orders PORT_DESTROYED before NO_SENDERS and handles INT32_MIN.
+    uint32_t p = ipc::port_allocate(1);
+    np = ipc::port_allocate(1);
+    prev = 0;
+    id1 = id2 = rescued = 0;
+    check(p != 0 && np != 0 &&
+              ipc::port_insert_right(p, p, 20 /*MAKE_SEND*/) == 0 &&
+              ipc::port_request_notification(p, 69 /*PORT_DESTROYED*/, 0, np, 21, &prev) == 0 &&
+              ipc::port_request_notification(p, 70 /*NO_SENDERS*/, 0, np, 21, &prev) == 0 &&
+              ipc::port_destruct(p, -1, 0) == 0,
+          "port_destruct rescue: destroy with srdelta=-1");
+    got1 = recv_id_and_port(np, &id1, &rescued);
+    got2 = recv_id_and_port(np, &id2, nullptr);
+    check(got1 && id1 == 69 && rescued != 0 && got2 && id2 == 70,
+          "port_destruct rescue: PORT_DESTROYED precedes NO_SENDERS");
+    if (rescued) ipc::port_destroy(ipc::current_task(), rescued);
+    ipc::port_destroy(ipc::current_task(), np);
+
+    p = ipc::port_allocate(1);
+    check(p != 0 && ipc::port_destruct(p, INT32_MIN, 0) == 0,
+          "port_destruct: INT32_MIN srdelta does not overflow");
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;

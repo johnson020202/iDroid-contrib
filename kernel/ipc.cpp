@@ -3724,17 +3724,31 @@ int port_destruct(uint32_t name, int32_t srdelta, uint64_t) {
   IpcHold h;
   Entry* e = entry(name);
   if (!e || !e->recv) return 17;
+  uint32_t id = e->port;
+  uint32_t id_gen = e->port_gen;
+  NotifyRef deferred_ns{};
+  uint32_t deferred_mscount = 0;
   if (srdelta < 0) {
-    uint32_t dlt = static_cast<uint32_t>(-srdelta);
+    uint32_t dlt = 0u - static_cast<uint32_t>(srdelta);
     if (e->send_urefs >= dlt) {
+      if (port_alive(id, id_gen)) {
+        Port& p = g->ports[id];
+        // Match port_destroy / XNU ipc_right_destruct: emit NO_SENDERS after
+        // kill_port hands off any rescued receive right via PORT_DESTROYED.
+        if (p.ns_notify && static_cast<int64_t>(p.srights) <= static_cast<int64_t>(dlt)) {
+          deferred_ns = p.ns_notify;
+          deferred_mscount = p.mscount;
+          p.ns_notify = {};
+        }
+      }
       e->send_urefs -= dlt;
-      for (uint32_t i = 0; i < dlt; ++i) drop_send(e->port);
+      for (uint32_t i = 0; i < dlt && port_alive(id, id_gen); ++i) drop_send(id);
     }
   }
-  uint32_t id = e->port;
   e->recv = false;
-  kill_port(id);
+  if (port_alive(id, id_gen)) kill_port(id);
   if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
+  if (deferred_ns) notify(deferred_ns, 70 /*MACH_NOTIFY_NO_SENDERS*/, deferred_mscount);
   return 0;
 }
 
@@ -3817,8 +3831,8 @@ int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
   return 0;
 }
 
-int port_destroy(int task, uint32_t name, int32_t expected_pid) {
-  IpcHold h;
+namespace {
+int port_destroy_locked(int task, uint32_t name, int32_t expected_pid) {
   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used ||
       (expected_pid >= 0 && g->tasks[task].pid != expected_pid))
     return 16;  // KERN_INVALID_TASK
@@ -3870,6 +3884,12 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
   }
   if (dn) notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
   return 0;
+}
+}  // namespace
+
+int port_destroy(int task, uint32_t name, int32_t expected_pid) {
+  IpcHold h;
+  return port_destroy_locked(task, name, expected_pid);
 }
 
 namespace {
@@ -4826,10 +4846,7 @@ int mk_timer_destroy(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
   if (!timer_entry(e)) return 4;
-  e->recv = false;
-  kill_port(e->port);
-  free_name(name);
-  return 0;
+  return port_destroy_locked(g_task, name, -1);
 }
 
 int mk_timer_arm(uint32_t name, uint64_t deadline) {

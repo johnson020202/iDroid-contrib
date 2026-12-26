@@ -847,6 +847,113 @@ int main() {
   assert(cc_first_layout.report_id == 1 && cc_first_layout.contact_count.present &&
          cc_first_layout.contact_count.bit_offset == 0);
 
+  // Parallel 2-slot descriptor with Contact Count: releasing slot 0 while slot 1 stays
+  // down (sparse fixed-slot reporting with cc=1) must keep slot 1's contact alive,
+  // ignore zero-filled leading slots sharing Contact ID 0, and ignore stale trailing
+  // tip-down slots once Contact Count contacts have been accepted.
+  static constexpr uint8_t parallel_2slot_cc[] = {
+      0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
+      0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x54, 0x15, 0x00, 0x25, 0x0a, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0xc0,
+  };
+  TouchLayout par_cc_layout{};
+  assert(parse_descriptor(
+      std::string_view(reinterpret_cast<const char*>(parallel_2slot_cc), sizeof parallel_2slot_cc),
+      &par_cc_layout));
+  assert(par_cc_layout.slot_count == 2 && par_cc_layout.contact_count.present &&
+         par_cc_layout.report_bytes == 13);
+  auto make_par_cc = [](uint8_t t0, uint8_t id0, uint16_t x0, uint16_t y0,
+                        uint8_t t1, uint8_t id1, uint16_t x1, uint16_t y1, uint8_t cc) {
+    char buf[13] = {
+        static_cast<char>(t0), static_cast<char>(id0),
+        static_cast<char>(x0 & 0xff), static_cast<char>(x0 >> 8),
+        static_cast<char>(y0 & 0xff), static_cast<char>(y0 >> 8),
+        static_cast<char>(t1), static_cast<char>(id1),
+        static_cast<char>(x1 & 0xff), static_cast<char>(x1 >> 8),
+        static_cast<char>(y1 & 0xff), static_cast<char>(y1 >> 8),
+        static_cast<char>(cc),
+    };
+    return std::string(buf, sizeof buf);
+  };
+  TouchTracker sparse_tracker{};
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(1, 1, 200, 300, 1, 2, 800, 700, 2), tracked));
+  assert(tracked[0].down && tracked[1].down &&
+         sparse_tracker.find_slot(1) == 0 && sparse_tracker.find_slot(2) == 1);
+  // Finger 1 (slot 0) lifts while finger 2 (slot 1) remains down and moves; cc=1.
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(0, 1, 200, 300, 1, 2, 820, 700, 1), tracked));
+  assert(!tracked[0].down && tracked[1].down && tracked[1].x == 0.82f &&
+         sparse_tracker.find_slot(1) == -1 && sparse_tracker.find_slot(2) == 1 &&
+         !sparse_tracker.in_split_frame && sparse_tracker.pending_contacts == 0);
+  // Continued motion in slot 1 with slot 0 empty and cc=1 must stay tracked.
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(0, 0, 0, 0, 1, 2, 850, 710, 1), tracked));
+  assert(!tracked[0].down && tracked[1].down && tracked[1].x == 0.85f &&
+         sparse_tracker.find_slot(2) == 1);
+  // Explicit lift-all with cc=0 clears finger 2.
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(0, 0, 0, 0, 0, 0, 0, 0, 0), tracked));
+  assert(!tracked[0].down && !tracked[1].down && sparse_tracker.find_slot(2) == -1);
+  // Active Contact ID 0 in slot 1 behind a zero-filled slot 0 must not spuriously lift.
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(0, 0, 0, 0, 1, 0, 500, 500, 1), tracked));
+  assert(sparse_tracker.find_slot(0) == 0 && tracked[0].down && tracked[0].x == 0.5f);
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(0, 0, 0, 0, 1, 0, 520, 500, 1), tracked));
+  assert(sparse_tracker.find_slot(0) == 0 && tracked[0].down && tracked[0].x == 0.52f);
+  // Packed cc=1 packet with a stale trailing tip-down slot must ignore slot 1.
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(1, 0, 520, 500, 1, 9, 900, 900, 1), tracked));
+  assert(sparse_tracker.find_slot(0) == 0 && sparse_tracker.find_slot(9) == -1 &&
+         tracked[0].down && !tracked[1].down);
+  // Slot-indexed parallel descriptor (no Contact ID) with Contact Count.
+  static constexpr uint8_t parallel_2slot_noid_cc[] = {
+      0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
+      0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x54, 0x15, 0x00, 0x25, 0x0a, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0xc0,
+  };
+  TouchLayout par_noid_layout{};
+  assert(parse_descriptor(
+      std::string_view(reinterpret_cast<const char*>(parallel_2slot_noid_cc),
+                       sizeof parallel_2slot_noid_cc),
+      &par_noid_layout));
+  TouchTracker sparse_noid_tracker{};
+  auto make_par_noid = [](uint8_t t0, uint16_t x0, uint16_t y0,
+                          uint8_t t1, uint16_t x1, uint16_t y1, uint8_t cc) {
+    char buf[11] = {
+        static_cast<char>(t0), static_cast<char>(x0 & 0xff), static_cast<char>(x0 >> 8),
+        static_cast<char>(y0 & 0xff), static_cast<char>(y0 >> 8),
+        static_cast<char>(t1), static_cast<char>(x1 & 0xff), static_cast<char>(x1 >> 8),
+        static_cast<char>(y1 & 0xff), static_cast<char>(y1 >> 8),
+        static_cast<char>(cc),
+    };
+    return std::string(buf, sizeof buf);
+  };
+  assert(sparse_noid_tracker.decode(par_noid_layout, make_par_noid(1, 200, 300, 1, 800, 700, 2), tracked));
+  assert(tracked[0].down && tracked[1].down);
+  assert(sparse_noid_tracker.decode(par_noid_layout, make_par_noid(0, 200, 300, 1, 840, 700, 1), tracked));
+  assert(!tracked[0].down && tracked[1].down && tracked[1].x == 0.84f);
+
   ButtonArrayGroup extreme_group{};
   extreme_group.logical_min = INT32_MIN;
   extreme_group.logical_max = INT32_MAX;

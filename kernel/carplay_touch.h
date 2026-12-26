@@ -810,6 +810,8 @@ struct TouchTracker {
     };
 
     uint32_t nslots = layout.slot_count;
+    uint32_t max_down_contacts = layout.slot_count;
+    uint32_t cc_consume = layout.slot_count;
     bool cc_frame_active = false;
     if (layout.contact_count.present) {
       uint32_t cc = read_ubits(payload, payload_len, layout.contact_count.bit_offset, layout.contact_count.bit_size);
@@ -819,12 +821,25 @@ struct TouchTracker {
         pending_contacts = cc;
         frame_seen_mask = 0;
         cc_frame_active = true;
-        nslots = std::min<uint32_t>(pending_contacts, layout.slot_count);
+        cc_consume = std::min<uint32_t>(pending_contacts, layout.slot_count);
+        // Parallel multi-slot reports whose Contact Count fits in one packet may keep
+        // remaining fingers in their original slots after an earlier slot lifts. Scan
+        // all slots while capping accepted tip-down contacts at Contact Count so stale
+        // trailing slots are still ignored.
+        if (layout.slot_count >= 2u && pending_contacts < layout.slot_count) {
+          nslots = layout.slot_count;
+          max_down_contacts = pending_contacts;
+        } else {
+          nslots = cc_consume;
+          max_down_contacts = cc_consume;
+        }
       } else if (in_split_frame && pending_contacts > 0u) {
         // HID split-frame continuation packet: Contact Count == 0 carries the
         // remaining contacts for the current frame, never a lift-all signal.
         cc_frame_active = true;
-        nslots = std::min<uint32_t>(pending_contacts, layout.slot_count);
+        cc_consume = std::min<uint32_t>(pending_contacts, layout.slot_count);
+        nslots = cc_consume;
+        max_down_contacts = cc_consume;
       } else {
         // Not inside a split-frame: Contact Count == 0 with all tips up is an
         // explicit lift-all report; if any slot still reports tip down, treat
@@ -855,9 +870,13 @@ struct TouchTracker {
     // in slot 1 while slot 0 is zero-padded) cannot spuriously release it.
     uint32_t pkt_down_ids[kMaxTouchSlots]{};
     size_t pkt_down_id_count = 0;
+    uint32_t pre_down_seen = 0;
     for (uint32_t i = 0; i < nslots; ++i) {
       const TouchSlotLayout& sl = layout.slots[i];
-      if (sl.slot.present && read_tip(sl)) {
+      if (!read_tip(sl)) continue;
+      if (pre_down_seen >= max_down_contacts) break;
+      ++pre_down_seen;
+      if (sl.slot.present) {
         uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
         bool seen = false;
         for (size_t j = 0; j < pkt_down_id_count; ++j) {
@@ -881,9 +900,14 @@ struct TouchTracker {
     uint8_t pkt_down_mask = 0;
     uint8_t released_in_pkt = 0;
     uint8_t restart_mask = 0;
+    uint32_t down_seen = 0;
     for (uint32_t i = 0; i < nslots; ++i) {
       const TouchSlotLayout& sl = layout.slots[i];
       bool down = read_tip(sl);
+      if (down) {
+        if (down_seen >= max_down_contacts) continue;
+        ++down_seen;
+      }
       int64_t raw_x = (sl.x.logical_min < 0)
                           ? static_cast<int64_t>(read_sbits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size))
                           : static_cast<int64_t>(read_ubits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size));
@@ -932,7 +956,7 @@ struct TouchTracker {
     }
 
     if (cc_frame_active) {
-      pending_contacts = (pending_contacts > nslots) ? (pending_contacts - nslots) : 0u;
+      pending_contacts = (pending_contacts > cc_consume) ? (pending_contacts - cc_consume) : 0u;
       if (pending_contacts == 0u) {
         in_split_frame = false;
         // On devices that report full-frame Contact Count (parallel multi-slot or

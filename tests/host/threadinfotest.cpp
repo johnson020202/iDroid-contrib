@@ -2663,17 +2663,19 @@ int main() {
   {
     auto call_get_ctx = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t data_size,
                            uint32_t name, int32_t* out_ret, uint64_t* out_ctx) {
-      uint8_t body[16] = {0, 0, 0, 0, 1, 0, 0, 0};
-      memcpy(body + 8, &name, 4);
+      const uint32_t prefix = (bits & 0x80000000u) ? 4u : 0u;
+      uint8_t body[20] = {};
+      body[prefix + 4] = 1;  // NDR int_rep
+      memcpy(body + prefix + 8, &name, 4);
       mig::Request rq{};
       rq.bits = bits;
-      rq.size = 24 + 8 + data_size;
+      rq.size = 24 + prefix + 8 + data_size;
       rq.remote = 0x103;
       rq.local = 0x2003;
       rq.id = 3228;  // MIG_mach_port_get_context_from_user
       rq.body = body;
       rq.kobj_data = kdata;
-      if (!mig::parse(rq)) return false;
+      if (!mig::parse(rq) || rq.data_size != data_size) return false;
       trap::Ctx ctx{};
       uint8_t reply[128] = {};
       uint32_t rsize = 0;
@@ -2686,18 +2688,20 @@ int main() {
     };
     auto call_set_ctx = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t data_size,
                            uint32_t name, uint64_t val, int32_t* out_ret) {
-      uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
-      memcpy(body + 8, &name, 4);
-      memcpy(body + 12, &val, 8);
+      const uint32_t prefix = (bits & 0x80000000u) ? 4u : 0u;
+      uint8_t body[28] = {};
+      body[prefix + 4] = 1;  // NDR int_rep
+      memcpy(body + prefix + 8, &name, 4);
+      memcpy(body + prefix + 12, &val, 8);
       mig::Request rq{};
       rq.bits = bits;
-      rq.size = 24 + 8 + data_size;
+      rq.size = 24 + prefix + 8 + data_size;
       rq.remote = 0x103;
       rq.local = 0x2003;
       rq.id = 3229;  // MIG_mach_port_set_context
       rq.body = body;
       rq.kobj_data = kdata;
-      if (!mig::parse(rq)) return false;
+      if (!mig::parse(rq) || rq.data_size != data_size) return false;
       trap::Ctx ctx{};
       uint8_t reply[128] = {};
       uint32_t rsize = 0;

@@ -303,6 +303,14 @@ final class TorchLinkState {
 
     void onTorchStrengthLevelChanged(int newStrengthLevel) {
         int clamped = Math.max(0, Math.min(maxStrength, newStrengthLevel));
+        if (clamped == 0 && pendingLocalOffs > 0 && plannedOn && on) {
+            // Delayed strength-0 callback from an earlier local setTorchMode(false) that has
+            // already been superseded by a successful ON must neither revoke ownership nor
+            // clear the live lit state. Leave pendingLocalOffs for the paired
+            // onTorchModeChanged(false) callback.
+            available = true;
+            return;
+        }
         if (!cameraReady && (clamped > 0 || on)) {
             pendingRestartOn = false;
         }

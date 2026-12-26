@@ -533,6 +533,58 @@ public final class TorchLinkTest {
         check(!s.isOwnedOn(), "rolled-back OFF must not swallow a later external OFF");
     }
 
+    // Delayed strength-0 callback from an earlier local OFF must not clear ownership or live
+    // lit state after a newer ON has already succeeded, whether it arrives before or without
+    // the paired onTorchModeChanged(false) callback.
+    private static void testDelayedStrengthZeroBeforeDelayedOff() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(4);
+        s.onTorchModeChanged(true, 4);
+        s.onOwnershipBarrier(e1);
+
+        check(s.beginLocalOff(true), "first OFF expects callback");
+        s.finishLocalOff();
+
+        long e2 = s.onLocalOnSucceeded(4);
+        s.onOwnershipBarrier(e2);
+        check(s.isOn() && s.strength() == 4 && s.isOwnedOn(), "replacement ON is active and owned");
+
+        // Delayed strength-0 from the superseded OFF arrives before onTorchModeChanged(false).
+        s.onTorchStrengthLevelChanged(0);
+        check(s.isOn() && s.strength() == 4 && s.isOwnedOn()
+                && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
+                "delayed strength-0 must preserve live ON state and ownership");
+
+        // Paired delayed onTorchModeChanged(false) drains pendingLocalOffs without clearing ON.
+        check(!s.onTorchModeChanged(false, 0), "delayed OFF should be suppressed");
+        check(s.isOn() && s.strength() == 4 && s.isOwnedOn(),
+                "paired delayed OFF must keep ON state and ownership");
+
+        // A subsequent real external OFF (pendingLocalOffs == 0) must clear ownership and state.
+        s.onTorchModeChanged(false, 0);
+        check(!s.isOn() && s.strength() == 0 && !s.isOwnedOn(),
+                "real external OFF must clear state and ownership");
+
+        // Provisional camera takeover before the barrier must also keep inherited torch ON.
+        TorchLinkState cam = newFlashState(5);
+        cam.onLocalOnSucceeded(3);
+        check(cam.beginLocalOff(true), "camera case OFF expects callback");
+        cam.finishLocalOff();
+        long ec = cam.onLocalOnSucceeded(3);
+        check(cam.beginCameraTakeover(), "camera takeover inherits live ON");
+        cam.onTorchStrengthLevelChanged(0);
+        cam.onOwnershipBarrier(ec);
+        check(cam.isOn() && cam.isOwnedOn(), "stale strength-0 must not mark provisional takeover off");
+        startPreview(cam, true);
+
+        // When no local OFF is pending, strength-0 still clears ownership immediately.
+        TorchLinkState ext = newFlashState(5);
+        ext.onOwnershipBarrier(ext.onLocalOnSucceeded(4));
+        ext.onTorchStrengthLevelChanged(0);
+        check(!ext.isOn() && ext.strength() == 0 && !ext.isOwnedOn(),
+                "external strength-0 with no pending local OFF clears ownership");
+    }
+
     private static void testLevelAndStatusEncoding() {
         check(TorchLinkState.levelToStrength(0.5f, 1) == 1, "maxStrength 1 -> 1");
         check(TorchLinkState.levelToStrength(0.01f, 5) == 1, "low positive level clamps to 1");
@@ -577,6 +629,7 @@ public final class TorchLinkTest {
         testRedundantOffAfterDelayedOnCallback();
         testCameraUnavailableInteraction();
         testFailedLocalOffRollsBackCounter();
+        testDelayedStrengthZeroBeforeDelayedOff();
         testLevelAndStatusEncoding();
         if (failures != 0) {
             System.err.println(failures + " TorchLinkTest failure(s)");

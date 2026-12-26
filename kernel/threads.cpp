@@ -287,6 +287,7 @@ struct Worker {
   Request req{};
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
+  bool is_manager = false;   // holds g_manager_busy (distinct from any workloop ID)
   bool constrained = false;  // counted in g_constrained while it runs its request
   bool blocked = false;      // temporarily outside g_active_constrained while in BlockingGuard
 };
@@ -403,9 +404,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
     uint64_t left = 0;
     int n;
     if (manager) {
-      // The event manager is exclusive: the thread that holds it (serving_wl == ~0)
+      // The event manager is exclusive: the thread that holds it (is_manager)
       // keeps it until a collection finds nothing; others deliver nothing.
-      if (w.serving_wl != ~0ull) {
+      if (!w.is_manager) {
         bool expected = false;
         if (!g_manager_busy.compare_exchange_strong(expected, true)) {
           // The busy manager rescans when it finishes; this request is spent (left set,
@@ -414,11 +415,13 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
           return false;
         }
       }
-      const_cast<Worker&>(w).serving_wl = ~0ull;  // marks the manager thread
+      const_cast<Worker&>(w).serving_wl = ~0ull;  // sentinel so workloop paths never reuse it
+      const_cast<Worker&>(w).is_manager = true;
       g_kevent_requested[1].store(false);
       n = kevent::workq_collect(changes, nchanges, list, data, kKeventDataSize, &left, true);
       if (n <= 0) {
         const_cast<Worker&>(w).serving_wl = 0;
+        const_cast<Worker&>(w).is_manager = false;
         g_manager_busy.store(false);
         if (kevent::workq_pending(true)) kevent_request(true);
         return false;
@@ -574,7 +577,7 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
     __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
   }
   if (old_port != cur) {
-    if (w->serving_wl && w->serving_wl != ~0ull)
+    if (w->serving_wl && !w->is_manager)
       kevent::workloop_rebind_thread(w->serving_wl, old_port, cur);
     w->port = cur;
   }
@@ -706,6 +709,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
       return true;
     }
     w->serving_wl = 0;
+    w->is_manager = false;
     while (true) {
       park_until_request(w);
       sync_worker_port(c.th, w);
@@ -914,7 +918,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 
 void finish_exiting_worker(Worker* w) {
   if (!w) return;
-  const bool was_manager = (w->serving_wl == ~0ull);
+  const bool was_manager = w->is_manager;
   bool was_constrained = false;
   {
     Hold h(g_wq_lock);

@@ -179,6 +179,7 @@ int main() {{
   g_kevent_pending_value = true;
   auto* wm = new Worker{{}};
   wm->serving_wl = ~0ull;
+  wm->is_manager = true;
   finish_exiting_worker(wm);
   assert(g_nworkers == 9);
   assert(!g_manager_busy.load());
@@ -186,7 +187,21 @@ int main() {{
   assert(g_kevent_request_calls.load() == 1);
   assert(!g_lock_held_during_kevent.load());
 
-  // 5. Concurrent WakeBatch::wake_one and finish_exiting_worker never free Worker before wake_one returns.
+  // 5. Exiting non-manager worker with all-ones workloop ID does not release another thread's manager lock.
+  reset_state();
+  g_nworkers = 10;
+  g_manager_busy.store(true);
+  g_kevent_pending_value = true;
+  auto* wwl = new Worker{{}};
+  wwl->serving_wl = ~0ull;
+  wwl->is_manager = false;
+  finish_exiting_worker(wwl);
+  assert(g_nworkers == 9);
+  assert(g_manager_busy.load());
+  assert(g_kevent_pending_calls.load() == 0);
+  assert(g_kevent_request_calls.load() == 0);
+
+  // 6. Concurrent WakeBatch::wake_one and finish_exiting_worker never free Worker before wake_one returns.
   reset_state();
   for (int i = 0; i < 400; ++i) {{
     g_nworkers = 1;

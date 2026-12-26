@@ -805,13 +805,13 @@ func copyUserXattrs(srcFd, dstFd int) error {
 			continue
 		}
 		val, err := readUserXattr(srcFd, name)
+		if err != nil && name == "user.idroid.owner" {
+			return fmt.Errorf("read %s: %w", name, err)
+		}
 		if err == noXattr || err == unix.ENOTSUP || err == unix.EOPNOTSUPP {
 			continue
 		}
 		if err != nil {
-			if name == "user.idroid.owner" {
-				return fmt.Errorf("read %s: %w", name, err)
-			}
 			if err == unix.E2BIG || err == unix.ENOSPC || err == unix.ERANGE {
 				continue
 			}

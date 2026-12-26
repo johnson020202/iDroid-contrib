@@ -2870,6 +2870,56 @@ int main() {
       iosurface::trap(5, rel);
       iosurface::trap(5, rel);
     }
+    // Concurrent trap(5) detach must not unmap the state page under trap(0/1),
+    // bulk attachment updates, cpu_reads, or cpu_writes.
+    {
+      iosurface::Props cp{};
+      cp.width = 4;
+      cp.height = 4;
+      cp.pixel_format = 0x42475241;  // 'BGRA'
+      cp.bytes_per_row = 16;
+      cp.alloc_size = 64;
+      uint32_t ok_rounds = 0;
+      for (int iter = 0; iter < 2000; ++iter) {
+        std::vector<uint64_t> out;
+        std::vector<uint8_t> made;
+        if (iosurface::method(0, {}, "", &cp, out, made) != 0 || made.size() < 0x1c) break;
+        uint32_t id = 0;
+        memcpy(&id, made.data() + 0x18, 4);
+        std::string arg(0xa0, '\0');
+        const uint64_t have = iosurface::kBulkAttachments;
+        const uint64_t changed = 0x4000 | 0x8;
+        memset(arg.data(), 1, have);
+        memcpy(arg.data() + 0x88, &have, 8);
+        memcpy(arg.data() + 0x90, &changed, 8);
+        memcpy(arg.data() + 0x98, &id, 4);
+        std::atomic<bool> go{false};
+        std::thread detacher([&] {
+          while (!go.load(std::memory_order_acquire)) {}
+          const uint64_t rel[6] = {id};
+          iosurface::trap(5, rel);
+        });
+        std::thread worker([&] {
+          const uint64_t uc[6] = {id, 0};
+          const uint64_t bulk[6] = {id, 1};
+          std::vector<uint64_t> wout;
+          std::vector<uint8_t> wmout;
+          go.store(true, std::memory_order_release);
+          iosurface::trap(0, uc);
+          iosurface::trap(1, uc);
+          iosurface::trap(9, bulk);
+          iosurface::method(27, {}, arg, nullptr, wout, wmout);
+          iosurface::cpu_reads(id);
+          iosurface::cpu_writes(id);
+        });
+        worker.join();
+        detacher.join();
+        const uint64_t rel[6] = {id};
+        iosurface::trap(5, rel);
+        ++ok_rounds;
+      }
+      check(ok_rounds == 2000, "concurrent detach with trap(0/1), bulk, cpu_reads/writes stays safe");
+    }
     rmdir(path::g_shm_dir);
   }
 

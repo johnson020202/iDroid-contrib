@@ -15,6 +15,7 @@ PURE_SOURCES = [
     "CameraLink.java",
     "CameraMetering.java",
     "CameraSelection.java",
+    "CameraTime.java",
     "CameraYuv.java",
     "LocalSocketInput.java",
     "TorchLinkState.java",
@@ -434,6 +435,7 @@ STUBS = {
     """,
     "android.os.SystemClock": """
         public static long elapsedRealtime() { return System.nanoTime() / 1000000; }
+        public static long elapsedRealtimeNanos() { return 0L; }
     """,
     "android.hardware.camera2.CameraAccessException": "extends Exception",
     "android.hardware.camera2.CameraCharacteristics": """
@@ -464,6 +466,8 @@ STUBS = {
         public static final Key<android.util.Range<Float>> CONTROL_ZOOM_RATIO_RANGE = new Key<>();
         public static final Key<android.graphics.Rect> SENSOR_INFO_ACTIVE_ARRAY_SIZE = new Key<>();
         public static final Key<android.util.SizeF> SENSOR_INFO_PHYSICAL_SIZE = new Key<>();
+        public static final Key<Integer> SENSOR_INFO_TIMESTAMP_SOURCE = new Key<>();
+        public static final int SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME = 1;
         public static final Key<android.hardware.camera2.params.StreamConfigurationMap>
                 SCALER_STREAM_CONFIGURATION_MAP = new Key<>();
         public <T> T get(Key<T> key) { return null; }

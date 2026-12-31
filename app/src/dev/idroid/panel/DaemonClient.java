@@ -1076,8 +1076,9 @@ final class DaemonClient {
             left = remainingTimeoutMs(clockNs.getAsLong(), deadlineNs);
             if (left <= 0) throw timeoutException("Timed out reading from idroid-daemon", null);
             setTimeout.set(left);
+            int n;
             try {
-                return in.read(b, off, len);
+                n = in.read(b, off, len);
             } catch (IOException e) {
                 if (!(e instanceof SocketTimeoutException)
                         && remainingTimeoutMs(clockNs.getAsLong(), deadlineNs) <= 0) {
@@ -1085,6 +1086,10 @@ final class DaemonClient {
                 }
                 throw e;
             }
+            if (remainingTimeoutMs(clockNs.getAsLong(), deadlineNs) <= 0) {
+                throw timeoutException("Timed out reading from idroid-daemon", null);
+            }
+            return n;
         }
 
         @Override
@@ -1119,11 +1124,13 @@ final class DaemonClient {
             }
         }
 
-        private static int writeOnce(FileDescriptor fd, byte[] data, int off, int len) throws IOException {
+        private static int writeOnce(FileDescriptor fd, byte[] data, int off, int len, long deadlineNs)
+                throws IOException {
             try {
                 return Os.write(fd, data, off, len);
             } catch (ErrnoException e) {
-                if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN) {
+                if ((e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN)
+                        && remainingTimeoutMs(System.nanoTime(), deadlineNs) > 0) {
                     return 0;
                 }
                 throw new IOException(e);
@@ -1154,7 +1161,7 @@ final class DaemonClient {
                         deadlineNs,
                         socket::setSoTimeout,
                         ignored -> pollEvents(poll, (short) OsConstants.POLLOUT, deadlineNs, "writing to"),
-                        (data, off, len) -> writeOnce(fd, data, off, len),
+                        (data, off, len) -> writeOnce(fd, data, off, len, deadlineNs),
                         System::nanoTime);
                 // Do NOT call shutdownOutput(): SwiftNIO closes channels on remote EOF
                 // before flushing the HTTP response when allowRemoteHalfClosure is false.

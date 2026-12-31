@@ -543,9 +543,16 @@ public final class DaemonClientTest {
     }
 
     private static void testSharedExchangeDeadline() throws Exception {
-        // Wraparound-safe remaining timeout math (negative nanoTime across zero and ceiling rounding).
-        check(DaemonClient.remainingTimeoutMs(-10_000_000L, 40_000_000L) == 50,
-                "remainingTimeoutMs across zero");
+        // Wraparound-safe remaining timeout math (including Long.MAX_VALUE -> Long.MIN_VALUE and ceiling rounding).
+        long wrapStart = Long.MAX_VALUE - 20_000_000L;
+        long wrapDeadline = wrapStart + 50_000_000L;
+        check(wrapDeadline < 0L, "wrapDeadline must wrap past Long.MAX_VALUE");
+        check(DaemonClient.remainingTimeoutMs(wrapStart, wrapDeadline) == 50,
+                "remainingTimeoutMs across Long.MAX_VALUE");
+        check(DaemonClient.remainingTimeoutMs(wrapStart + 25_000_000L, wrapDeadline) == 25,
+                "remainingTimeoutMs after wrap into Long.MIN_VALUE");
+        check(DaemonClient.remainingTimeoutMs(wrapStart + 50_000_000L, wrapDeadline) == 0,
+                "remainingTimeoutMs at wrapped deadline");
         check(DaemonClient.remainingTimeoutMs(0L, 1_000_001L) == 2,
                 "remainingTimeoutMs rounds up fractional millisecond");
         check(DaemonClient.remainingTimeoutMs(100L, 100L) == 0,
@@ -604,7 +611,7 @@ public final class DaemonClientTest {
 
         // Single-byte read() must route through byte-array read(byte[], off, len) and preserve bytes.
         clockNs[0] = 0L;
-        byte[] singleBytes = {0x7f, 0x00, 0x41};
+        byte[] singleBytes = {(byte) 0xff, 0x7f, 0x00, 0x41};
         int[] singlePos = {0};
         InputStream singleSrc = new InputStream() {
             @Override
@@ -621,8 +628,29 @@ public final class DaemonClientTest {
         };
         DaemonClient.DeadlineInputStream singleTimed = new DaemonClient.DeadlineInputStream(
                 singleSrc, 100_000_000L, ms -> {}, ms -> {}, () -> clockNs[0]);
-        check(singleTimed.read() == 0x7f && singleTimed.read() == 0x00 && singleTimed.read() == 0x41
+        check(singleTimed.read() == 0xff && singleTimed.read() == 0x7f
+                && singleTimed.read() == 0x00 && singleTimed.read() == 0x41
                 && singleTimed.read() == -1, "single-byte reads must stay unsigned and detect EOF");
+
+        // A successful final read returning past the deadline must still throw SocketTimeoutException.
+        clockNs[0] = 0L;
+        InputStream lateFinal = new InputStream() {
+            @Override public int read() { return -1; }
+            @Override public int read(byte[] b, int off, int len) {
+                clockNs[0] = 150_000_000L;
+                b[off] = 0x42;
+                return 1;
+            }
+        };
+        boolean lateFinalTimedOut = false;
+        try {
+            new DaemonClient.DeadlineInputStream(
+                    lateFinal, 150_000_000L, ms -> {}, ms -> {}, () -> clockNs[0])
+                    .read(new byte[8], 0, 8);
+        } catch (SocketTimeoutException expected) {
+            lateFinalTimedOut = true;
+        }
+        check(lateFinalTimedOut, "successful read completing at/past deadline must throw SocketTimeoutException");
 
         // Write retry budget shrinks across partial writes and retries, then throws SocketTimeoutException.
         clockNs[0] = 0L;

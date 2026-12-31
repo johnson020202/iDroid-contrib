@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -162,7 +163,10 @@ print("network_connect_poll: ok")
 
 
 class NetworkConnectPollTest(unittest.TestCase):
-    @unittest.skipUnless(shutil.which(os.environ.get("SWIFTC", "swiftc")), "requires swiftc")
+    @unittest.skipUnless(
+        sys.platform == "darwin" and shutil.which(os.environ.get("SWIFTC", "swiftc")),
+        "requires Darwin swiftc",
+    )
     def test_connect_test_eintr_deadline_and_errors(self):
         swiftc = os.environ.get("SWIFTC", "swiftc")
         source = extract_connect_test_swift()

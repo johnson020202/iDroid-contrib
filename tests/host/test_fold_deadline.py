@@ -101,12 +101,14 @@ expect(threw && gSwapTimeouts.count == 13 && gSleepCalls == 12 && FakeClock.ns =
        && gHingeSets == [180.0, 0.0],
        "case 2 unexpected: threw=\\(threw) count=\\(gSwapTimeouts.count) sleeps=\\(gSleepCalls) clock=\\(FakeClock.ns) hinges=\\(gHingeSets)")
 
-// 3. Passing 0 or negative reply returns false immediately and restores the hinge angle.
-gHingeAngle = 15; gHingeSets = []; gSwapTimeouts = []; gSwapDurationsNs = [0]
-gSwapResults = [0]; gSleepCalls = 0; FakeClock.ns = 100_000_000_000
-let ok3 = try! GuestAPI.springBoardFold(to: 180, seconds: 1.0, orientation: 0, profile: 0)
-expect(!ok3 && gSwapTimeouts.count == 1 && gSleepCalls == 0 && gHingeSets == [180.0, 15.0],
-       "case 3 unexpected: ok=\\(ok3) hinges=\\(gHingeSets)")
+// 3. Passing 0 or negative (-1, missing service) reply returns false immediately and restores the hinge angle.
+for reply: Int32 in [0, -1] {
+    gHingeAngle = 15; gHingeSets = []; gSwapTimeouts = []; gSwapDurationsNs = [0]
+    gSwapResults = [reply]; gSleepCalls = 0; FakeClock.ns = 100_000_000_000
+    let ok3 = try! GuestAPI.springBoardFold(to: 180, seconds: 1.0, orientation: 0, profile: 0)
+    expect(!ok3 && gSwapTimeouts.count == 1 && gSleepCalls == 0 && gHingeSets == [180.0, 15.0],
+           "case 3 reply=\\(reply) unexpected: ok=\\(ok3) hinges=\\(gHingeSets)")
+}
 
 // 4. Huge/NaN duration values and near-max uptime never trap.
 gHingeAngle = 0; gHingeSets = []; gSwapTimeouts = []; gSwapDurationsNs = [350_000_000]

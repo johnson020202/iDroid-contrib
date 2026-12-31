@@ -191,16 +191,22 @@ static dispatch_queue_t getRampQueue(void) {
 static BOOL readHandshakeFloat(int fd, float *out) {
   uint8_t buf[4];
   size_t got = 0;
-  uint64_t deadline = zoomNowNs() + 50000000ULL;
+  uint64_t start = zoomNowNs();
+  if (!start) return NO;
+  uint64_t deadline = start + 50000000ULL;
   while (got < sizeof(buf)) {
-    uint64_t now = zoomNowNs();
-    if (now >= deadline) return NO;
-    int waitMs = (int)((deadline - now + 999999ULL) / 1000000ULL);
     struct pollfd pfd = {fd, POLLIN, 0};
     int pr;
-    do {
+    for (;;) {
+      uint64_t now = zoomNowNs();
+      if (!now || now >= deadline) return NO;
+      uint64_t leftNs = deadline - now;
+      if (leftNs > 50000000ULL) leftNs = 50000000ULL;
+      int waitMs = (int)((leftNs + 999999ULL) / 1000000ULL);
       pr = poll(&pfd, 1, waitMs);
-    } while (pr < 0 && errno == EINTR);
+      if (pr < 0 && errno == EINTR) continue;
+      break;
+    }
     if (pr <= 0 || !(pfd.revents & POLLIN)) return NO;
     ssize_t n;
     do {

@@ -1027,8 +1027,7 @@ uint32_t user_access(const char* host_path, const char* guest_path, const struct
     bool read_only = (mount_read_only || cryptex || d::is_macos_sealed_host_path(host_path)) &&
                      (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode));
     // The mount snapshot can miss an image whose reservation is being published.
-    read_only = read_only || diskimage::in_hidden_folder(guest_path) ||
-                (!strncmp(guest_path, "/Volumes/", 9) && on_attached_volume(host_path));
+    read_only = read_only || diskimage::in_hidden_folder(guest_path) || on_attached_volume(host_path);
     if (read_only || sandbox::host_path_denied(host_path, true)) granted &= ~W_OK;
   }
   return static_cast<uint32_t>(granted);
@@ -2373,8 +2372,9 @@ bool under_volumes(const char* host_path) {
   if (!host_path) return false;
   size_t rl = path::root_len();
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
-  return strncmp(host_path, path::root(), rl) == 0 && strncmp(host_path + rl, "/Volumes/", 9) == 0 &&
-         host_path[rl + 9] != 0;
+  if (strncmp(host_path, path::root(), rl) != 0) return false;
+  if (strncmp(host_path + rl, "/Volumes/", 9) == 0 && host_path[rl + 9] != 0) return true;
+  return volumes_attached() && on_attached_volume(host_path);
 }
 
 // Taken once per thread: an attach started inside a call that holds it (DiskImageMounter's

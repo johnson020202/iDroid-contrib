@@ -401,6 +401,59 @@ bool volumes_child(const char* guest) {
   return strncmp(guest, "/Volumes/", 9) == 0 && guest[9] && guest[9] != '.' && !strchr(guest + 9, '/');
 }
 
+// Whether a canonical guest path is an allowed disk image mount point: either a direct child
+// of /Volumes or a multi-component writable path outside sealed system locations (for tools
+// such as Homebrew that pass -mountrandom/-mountpoint under /private/tmp).
+bool valid_mount_point(const char* guest) {
+  if (!guest || guest[0] != '/' || guest[1] == 0) return false;
+  size_t len = strlen(guest);
+  if (guest[len - 1] == '/') return false;
+  if (strstr(guest, "/./") || strstr(guest, "/../")) return false;
+  if (len >= 2 && (strcmp(guest + len - 2, "/.") == 0 || (len >= 3 && strcmp(guest + len - 3, "/..") == 0)))
+    return false;
+  if (strcmp(guest, "/Volumes") == 0) return false;
+  if (strncmp(guest, "/Volumes/", 9) == 0) return volumes_child(guest);
+  if (d::is_macos_sealed_guest_path(guest)) return false;
+  return strchr(guest + 1, '/') != nullptr;
+}
+
+bool random_mount_point(const char* root_arg, std::string* out, std::string* err) {
+  char mr_host[path::kMax], mr_guest[path::kMax];
+  if (int e = path::resolve(root_arg, true, mr_host, mr_guest)) {
+    *err = std::string(root_arg) + ": " + strerror(e == d::ENOENT_ ? ENOENT : EINVAL);
+    return false;
+  }
+  struct stat st;
+  if (stat(mr_host, &st) != 0) {
+    *err = std::string(root_arg) + ": " + strerror(errno);
+    return false;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    *err = std::string(root_arg) + ": " + strerror(ENOTDIR);
+    return false;
+  }
+  std::string base(mr_guest);
+  while (base.size() > 1 && base.back() == '/') base.pop_back();
+  static constexpr char kHex[] = "0123456789abcdef";
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    unsigned char raw[3];
+    if (getrandom(raw, sizeof raw, 0) != static_cast<ssize_t>(sizeof raw)) {
+      *err = "cannot generate random mount point";
+      return false;
+    }
+    char sub[12];
+    snprintf(sub, sizeof sub, "dmg.%c%c%c%c%c%c", kHex[raw[0] >> 4], kHex[raw[0] & 15], kHex[raw[1] >> 4],
+             kHex[raw[1] & 15], kHex[raw[2] >> 4], kHex[raw[2] & 15]);
+    std::string host = std::string(mr_host) + "/" + sub;
+    if (lstat(host.c_str(), &st) != 0 && errno == ENOENT) {
+      *out = base + "/" + sub;
+      return true;
+    }
+  }
+  *err = std::string(root_arg) + ": cannot generate unique mount point";
+  return false;
+}
+
 }  // namespace
 
 const char* g_fwprep = nullptr;
@@ -425,11 +478,15 @@ const char* g_fwprep = nullptr;
   }
   if (trap::volume_of_image(st.st_dev, st.st_ino, on, on_cap)) return 0;
   if (mount_point) {
-    // Only in /Volumes (a reboot's cleanup knows no other place): refused before unpacking.
+    // Refuse sealed paths, root-level folders, and nested /Volumes paths before unpacking.
     char mp_host[path::kMax], mp_guest[path::kMax];
-    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !volumes_child(mp_guest)) {
-      snprintf(error, error_cap, "%s: disk images attach in /Volumes only", mount_point);
+    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !valid_mount_point(mp_guest)) {
+      snprintf(error, error_cap, "%s: mount point not allowed", mount_point);
       return d::EINVAL_;
+    }
+    if (trap::on_attached_volume(mp_host)) {
+      snprintf(error, error_cap, "%s: mount point is on a read-only disk image volume", mount_point);
+      return d::EROFS_;
     }
   }
 
@@ -500,8 +557,7 @@ const char* g_fwprep = nullptr;
     }
     char canonical[path::kMax];
     if (path::resolve(target_guest, false, target_host, canonical) != 0) continue;
-    // Only in /Volumes: what is mounted elsewhere would be left behind by a reboot's cleanup.
-    if (!volumes_child(canonical)) break;
+    if (!valid_mount_point(canonical)) break;
     if (trap::is_volume(canonical)) continue;
     if (strlen(canonical) >= kMountPointMax) {
       failure = "the volume's name is too long";
@@ -556,7 +612,7 @@ const char* g_fwprep = nullptr;
       snprintf(error, error_cap, "%s", failure);
       return failure_code;
     }
-    snprintf(error, error_cap, "%s: mount point not available (disk images attach in /Volumes)",
+    snprintf(error, error_cap, "%s: mount point not available",
              mount_point ? mount_point : name.c_str());
     return d::EBUSY_;
   }
@@ -597,22 +653,20 @@ const char* g_fwprep = nullptr;
   // into the folder (a directory open in it) follows it there, and nothing written through it
   // would survive the deletion. A folder that cannot move stays mounted.
   static std::atomic<unsigned> detaches;
-  char gone[path::kMax];
-  snprintf(gone, sizeof gone, "%s", host);
-  char* slash = strrchr(gone, '/');
-  if (!slash) {
+  char volumes[path::kMax], gone[path::kMax] = "";
+  if (path::resolve("/Volumes", true, volumes) != 0) {
     unlock_list(list);
-    return d::EINVAL_;
+    return d::EIO_;
   }
-  size_t room = sizeof gone - static_cast<size_t>(slash + 1 - gone);
   HiddenFolder hidden(gone);
   int e = 0;
   // A name of this process's taken by an eject an earlier process of this pid left (killed
-  // before it deleted its folder): the next one.
+  // before it deleted its folder): the next one. Always placed under /Volumes so
+  // diskimage::in_hidden_folder() and boot() clean up volumes mounted outside /Volumes too.
   for (int tries = 0; tries < 64; ++tries) {
-    int n = snprintf(slash + 1, room, "%s%d-%u", kDetachPrefix, static_cast<int>(getpid()),
+    int n = snprintf(gone, sizeof gone, "%s/%s%d-%u", volumes, kDetachPrefix, static_cast<int>(getpid()),
                      detaches.fetch_add(1, std::memory_order_relaxed));
-    if (n < 0 || static_cast<size_t>(n) >= room) {
+    if (n < 0 || static_cast<size_t>(n) >= sizeof gone) {
       e = ENAMETOOLONG;
       break;
     }
@@ -736,7 +790,7 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
   }
   if (!attaching && !detaching) return false;
 
-  bool plist = false, quiet = false, browse = true, force = false;
+  bool plist = false, quiet = false, browse = true, force = false, mount_random = false;
   const char* mount_point = nullptr;
   const char* mount_root = nullptr;
   const char* target = nullptr;
@@ -749,10 +803,15 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
       else if (a == "force") force = true;
       else if (a == "nobrowse") browse = false;
       else if (a == "mountpoint" && argv[i + 1]) mount_point = argv[++i];
-      else if (a == "mountroot" && argv[i + 1]) mount_root = argv[++i];
-      else if ((a == "shadow" || a == "drivekey" || a == "section" || a == "owners" || a == "imagekey" ||
-                a == "recover" || a == "cacert" || a == "encryption" || a == "certificate" || a == "pubkey") &&
-               argv[i + 1] && argv[i + 1][0] != '-')
+      else if (a == "mountroot" && argv[i + 1]) {
+        mount_root = argv[++i];
+        mount_random = false;
+      } else if (a == "mountrandom" && argv[i + 1]) {
+        mount_root = argv[++i];
+        mount_random = true;
+      } else if ((a == "shadow" || a == "drivekey" || a == "section" || a == "owners" || a == "imagekey" ||
+                  a == "recover" || a == "cacert" || a == "encryption" || a == "certificate" || a == "pubkey") &&
+                 argv[i + 1] && argv[i + 1][0] != '-')
         ++i;
     } else if (!target) {
       target = argv[i];
@@ -760,12 +819,12 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
   }
   if (!target) return false;
 
-  request = {argv[1], target, mount_point, mount_root, attaching, plist, quiet, browse, force};
+  request = {argv[1], target, mount_point, mount_root, attaching, plist, quiet, browse, force, mount_random};
   return true;
 }
 
 [[gnu::noinline]] char** run_exec(const ExecRequest& request) {
-  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force] = request;
+  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force, mount_random] = request;
   if (strcmp(verb, "info") == 0) return answer(info(plist), "", 0, nullptr);
   if (verb[0] == '-') {  // apfs_probe
     std::string name, uuid;
@@ -781,13 +840,21 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
     char on[path::kMax], msg[1024];
     std::string mp;
     if (!mount_point && mount_root) {
-      // NAME under the root: the volume's name is not known yet; the image's is near it.
-      std::string base = target;
-      size_t s = base.rfind('/');
-      if (s != std::string::npos) base.erase(0, s + 1);
-      size_t dot = base.rfind('.');
-      if (dot != std::string::npos && dot > 0) base.erase(dot);
-      mp = std::string(mount_root) + "/" + base;
+      if (mount_random) {
+        std::string rand_err;
+        if (!random_mount_point(mount_root, &mp, &rand_err))
+          return answer("", "hdiutil: attach failed - " + rand_err + "\n", 1, nullptr);
+      } else {
+        // NAME under the root: the volume's name is not known yet; the image's is near it.
+        std::string base = target;
+        size_t s = base.rfind('/');
+        if (s != std::string::npos) base.erase(0, s + 1);
+        size_t dot = base.rfind('.');
+        if (dot != std::string::npos && dot > 0) base.erase(dot);
+        std::string root_dir = mount_root;
+        while (root_dir.size() > 1 && root_dir.back() == '/') root_dir.pop_back();
+        mp = root_dir + "/" + base;
+      }
       mount_point = mp.c_str();
     }
     int e = attach(target, mount_point, browse, on, sizeof on, msg, sizeof msg);
@@ -884,6 +951,7 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
 
 void boot() {
   size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   std::string lf = list_path("");
   unlink(list_path(".new").c_str());  // a list change cut short: the list before it stands
   if (FILE* f = fopen(lf.c_str(), "re")) {
@@ -891,14 +959,14 @@ void boot() {
     size_t cap = 0;
     while (getline(&line, &cap, f) > 0) {
       line[strcspn(line, "\n")] = 0;
-      // "TOKEN PATH": only what is in the guest's /Volumes, and only the folder that still
-      // carries the token (kMarkAttr), not one made at that place since.
+      // "TOKEN PATH": only a valid mount point inside the guest root, and only the folder that
+      // still carries the token (kMarkAttr), not one made at that place since.
       char* sp = strchr(line, ' ');
       if (!sp) continue;
       *sp = 0;
       const char* token = line;
       const char* p = sp + 1;
-      if (strncmp(p, path::root(), rl) != 0 || !volumes_child(p + rl) || strstr(p, "/../")) continue;
+      if (strncmp(p, path::root(), rl) != 0 || p[rl] != '/' || !valid_mount_point(p + rl)) continue;
       char mark[2 * kTokenBytes + 1];
       ssize_t n = lgetxattr(p, kMarkAttr, mark, sizeof mark - 1);
       if (n > 0 && static_cast<size_t>(n) == strlen(token) && memcmp(mark, token, static_cast<size_t>(n)) == 0)

@@ -1405,6 +1405,142 @@ static void test_unpack_long_output(const std::string& top) {
   diskimage::g_fwprep = nullptr;
 }
 
+// -mountrandom, -mountroot, and -mountpoint outside /Volumes (e.g. Homebrew cask DMG installs
+// under /private/tmp). Also checks sealed/root-level rejections, read-only enforcement, nesting
+// refusal, detach staging in /Volumes, and boot cleanup of token-marked volumes outside /Volumes.
+static void test_mount_outside_volumes(const std::string& top) {
+  std::string root = top + "/root", volumes = root + "/Volumes";
+  std::string ptmp = root + "/private/tmp", mrand = ptmp + "/homebrew-dmgXXX";
+  mkdir((root + "/private").c_str(), 0755);
+  mkdir(ptmp.c_str(), 0755);
+  mkdir(mrand.c_str(), 0755);
+  symlink("private/tmp", (root + "/tmp").c_str());
+  static std::string fwprep;
+  fwprep = fake_fwprep(top);
+  diskimage::g_fwprep = fwprep.c_str();
+  put_file(ptmp + "/Warp.dmg", 4096);
+  put_file(ptmp + "/notadir", 8);
+
+  bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  auto free_reply = [](char** r) {
+    for (int i = 0; r[i]; ++i) free(r[i]);
+    free(r);
+  };
+
+  // Exact Homebrew invocation: -mountrandom creates dmg.<hex> under /private/tmp/homebrew-dmgXXX.
+  const char* args[] = {"hdiutil", "attach", "-plist", "-nobrowse", "-readonly",
+                        "-mountrandom", "/private/tmp/homebrew-dmgXXX", "/private/tmp/Warp.dmg", nullptr};
+  diskimage::ExecRequest req;
+  check(diskimage::plan_exec("/usr/bin/hdiutil", args, req) && req.mount_random &&
+            strcmp(req.target, "/private/tmp/Warp.dmg") == 0 &&
+            strcmp(req.mount_root, "/private/tmp/homebrew-dmgXXX") == 0,
+        "plan_exec parses -mountrandom without consuming the image path");
+  char** r = diskimage::run_exec(req);
+  std::string out = r[4], err = r[5], code = r[6];
+  free_reply(r);
+  std::string key = "<key>mount-point</key>\n\t\t\t<string>";
+  size_t kp = out.find(key), ke = kp == std::string::npos ? kp : out.find("</string>", kp + key.size());
+  std::string mp = (kp != std::string::npos && ke != std::string::npos)
+                       ? out.substr(kp + key.size(), ke - kp - key.size())
+                       : "";
+  const std::string prefix = "/private/tmp/homebrew-dmgXXX/dmg.";
+  check(code == "0" && err.empty() && mp.compare(0, prefix.size(), prefix) == 0 && mp.size() == prefix.size() + 6,
+        "-mountrandom mounts under a random dmg.<hex> directory");
+  if (!mp.empty()) {
+    std::string host_mp = root + mp;
+    check(trap::is_volume(mp.c_str()) && exists(host_mp + "/App.app/file") &&
+              darwin::is_read_only_host_path((host_mp + "/App.app/file").c_str()) &&
+              trap::on_attached_volume((host_mp + "/new").c_str()),
+          "volume mounted outside /Volumes is listed and read-only");
+    char on[path::kMax] = {}, msg[1024] = {};
+    // Another image at a path inside the attached read-only volume is refused before unpacking.
+    put_file(ptmp + "/Inner.dmg", 4096);
+    int inner = diskimage::attach("/private/tmp/Inner.dmg", (mp + "/inner").c_str(), false, on, sizeof on, msg, sizeof msg);
+    check(inner == darwin::EROFS_, "attaching inside an attached volume outside /Volumes is refused");
+    // Detach moves the folder into /Volumes/.idroid-detach-* and clears it.
+    check(diskimage::detach(mp.c_str(), true) == 0 && !trap::is_volume(mp.c_str()) && !exists(host_mp) &&
+              count_prefixed(volumes, ".idroid-detach-") == 0,
+          "volume mounted outside /Volumes detaches cleanly via /Volumes");
+  }
+
+  // Nonexistent and non-directory -mountrandom fail before unpacking.
+  const char* bad_missing[] = {"hdiutil", "attach", "-mountrandom", "/private/tmp/no-such-dir",
+                               "/private/tmp/Warp.dmg", nullptr};
+  req = {};
+  check(diskimage::plan_exec("/usr/bin/hdiutil", bad_missing, req), "plan_exec accepts missing -mountrandom");
+  r = diskimage::run_exec(req);
+  check(strcmp(r[6], "1") == 0 && strstr(r[5], "no-such-dir") != nullptr,
+        "-mountrandom fails cleanly for missing directory");
+  free_reply(r);
+
+  const char* bad_file[] = {"hdiutil", "attach", "-mountrandom", "/private/tmp/notadir",
+                            "/private/tmp/Warp.dmg", nullptr};
+  req = {};
+  check(diskimage::plan_exec("/usr/bin/hdiutil", bad_file, req), "plan_exec accepts file -mountrandom");
+  r = diskimage::run_exec(req);
+  check(strcmp(r[6], "1") == 0 && strstr(r[5], "notadir") != nullptr,
+        "-mountrandom fails cleanly for non-directory");
+  free_reply(r);
+
+  // -mountroot with trailing slash and -mountpoint via symlinked /tmp.
+  const char* mroot_args[] = {"hdiutil", "attach", "-mountrandom", "/private/tmp/homebrew-dmgXXX",
+                              "-mountroot", "/private/tmp/", "/private/tmp/Warp.dmg", nullptr};
+  req = {};
+  check(diskimage::plan_exec("/usr/bin/hdiutil", mroot_args, req) && !req.mount_random &&
+            strcmp(req.mount_root, "/private/tmp/") == 0,
+        "later -mountroot overrides earlier -mountrandom");
+  r = diskimage::run_exec(req);
+  check(strcmp(r[6], "0") == 0 && trap::is_volume("/private/tmp/Warp"),
+        "-mountroot with trailing slash attaches outside /Volumes");
+  free_reply(r);
+  check(diskimage::detach("/private/tmp/Warp", true) == 0, "-mountroot volume detaches");
+
+  char on[path::kMax] = {}, msg[1024] = {};
+  int e = diskimage::attach("/private/tmp/Warp.dmg", "/tmp/warpmnt", false, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && strcmp(on, "/private/tmp/warpmnt") == 0 && trap::is_volume("/private/tmp/warpmnt"),
+        "-mountpoint through symlinked /tmp canonicalizes to /private/tmp/warpmnt");
+  // Simulate a reboot leaving the volume listed with its token beside an unmarked sibling dir.
+  std::string keep = ptmp + "/keep-dir";
+  mkdir(keep.c_str(), 0755);
+  put_file(keep + "/file", 5);
+  diskimage::boot();
+  check(!exists(ptmp + "/warpmnt") && exists(keep + "/file"),
+        "boot removes token-marked volume outside /Volumes and preserves unmarked sibling");
+  trap::remove_volume("/private/tmp/warpmnt");
+  unlink((keep + "/file").c_str());
+  rmdir(keep.c_str());
+
+  // Rejected mount points: root, /Volumes, hidden/nested /Volumes, single-segment, sealed.
+  for (const char* bad : {"/", "/Volumes", "/Volumes/.hidden", "/Volumes/a/b", "/tmp", "/System/Library/Test"}) {
+    msg[0] = 0;
+    e = diskimage::attach("/private/tmp/Warp.dmg", bad, false, on, sizeof on, msg, sizeof msg);
+    check(e == darwin::EINVAL_ && strstr(msg, "not allowed") != nullptr,
+          (std::string("rejected mount point ") + bad).c_str());
+  }
+
+  // Non-empty directory outside /Volumes is preserved across attach and boot.
+  std::string busy = ptmp + "/busy-mnt";
+  mkdir(busy.c_str(), 0755);
+  put_file(busy + "/mine", 7);
+  e = diskimage::attach("/private/tmp/Warp.dmg", "/private/tmp/busy-mnt", false, on, sizeof on, msg, sizeof msg);
+  diskimage::boot();
+  check(e == darwin::EBUSY_ && exists(busy + "/mine") && !exists(busy + "/App.app"),
+        "non-empty mount point outside /Volumes is untouched");
+  unlink((busy + "/mine").c_str());
+  rmdir(busy.c_str());
+  unlink((root + "/tmp").c_str());
+  unlink((ptmp + "/Warp.dmg").c_str());
+  unlink((ptmp + "/Inner.dmg").c_str());
+  unlink((ptmp + "/notadir").c_str());
+  rmdir(mrand.c_str());
+  rmdir(ptmp.c_str());
+  rmdir((root + "/private").c_str());
+
+  darwin::g_macos_ssv = was_mac;
+  diskimage::g_fwprep = nullptr;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1434,6 +1570,7 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_unpack_long_output(top);
+  test_mount_outside_volumes(top);
   test_quarantine_container(top);
   test_fsopt_return_realdev_and_data_flags(top);
   std::string rm = std::string("rm -rf '") + top + "'";

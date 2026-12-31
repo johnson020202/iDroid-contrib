@@ -14,8 +14,9 @@
 // What is done instead: fwprep (the app's libfwprep.so; tools/fwprep/hfs.go, "fwprep dmg")
 // reads the image (UDIF of any compression, a sparse image or bundle, or raw; HFS+ or APFS;
 // files compressed by the file system decompressed, extended attributes and resource forks
-// kept as ikernel keeps xattrs) and unpacks its volume into the guest's /Volumes, after
-// checking that it fits on the host. That folder becomes a volume of the mount table
+// kept as ikernel keeps xattrs) and unpacks its volume via staging in /Volumes (moving it into
+// /Volumes/NAME or an explicit -mountpoint/-mountroot/-mountrandom target outside sealed paths),
+// after checking that it fits on the host. That folder becomes a volume of the mount table
 // (bsd_fs.cpp: add_volume): read-only (every write, create, unlink, rename or setattr under it
 // fails with EROFS: darwin::is_read_only_host_path), local, nosuid, nodev, its fsid its own,
 // its size the image's, so statfs, getfsstat and getattrlist see a mounted volume. It is
@@ -134,7 +135,7 @@ int detach(const char* on, bool force);
 // the replacement image has loaded and a START_SUSPENDED child has resumed.
 struct ExecRequest {
   const char *verb = nullptr, *target = nullptr, *mount_point = nullptr, *mount_root = nullptr;
-  bool attaching = false, plist = false, quiet = false, browse = true, force = false;
+  bool attaching = false, plist = false, quiet = false, browse = true, force = false, mount_random = false;
 };
 bool plan_exec(const char* path, const char* const* argv, ExecRequest& request);
 char** run_exec(const ExecRequest& request);  // argv for /bin/sh to print the result

@@ -71,10 +71,13 @@ enum FakeClock {
 
 var gMode = 0
 var gWaitCalls = 0
+var gNonBlockingWaitCalls = 0
 var gBlockingWaitCalls = 0
 var gKillCalls = 0
+var gSleepCalls = 0
 
 func hookSleep() {
+    gSleepCalls += 1
     FakeClock.ns += 10_000_000
 }
 
@@ -86,6 +89,7 @@ func hookKill(_ pid: pid_t, _ sig: Int32) -> Int32 {
 
 func hookWaitpid(_ pid: pid_t, _ status: UnsafeMutablePointer<Int32>!, _ options: Int32) -> pid_t {
     gWaitCalls += 1
+    if options == WNOHANG { gNonBlockingWaitCalls += 1 }
     if options == 0 { gBlockingWaitCalls += 1 }
     if gMode == 1 {
         if gWaitCalls == 1 {
@@ -129,39 +133,41 @@ func expect(_ condition: Bool, _ msg: String) {
 }
 
 // 1. EINTR on WNOHANG retries and succeeds without killing child.
-gMode = 1; gWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; FakeClock.ns = 10_000_000_000
+gMode = 1; gWaitCalls = 0; gNonBlockingWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; gSleepCalls = 0; FakeClock.ns = 10_000_000_000
 let r1 = try! GuestAPI.runProgram("/bin/true", [], timeout: 1.0) { _, _ in }
 expect(!r1.timedOut && r1.exitCode == 0 && gKillCalls == 0 && gWaitCalls == 2,
        "case 1 unexpected: \\(r1) kills=\\(gKillCalls) waits=\\(gWaitCalls)")
 
 // 2. Non-EINTR WNOHANG failure (ECHILD) stops immediately without calling kill().
-gMode = 2; gWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; FakeClock.ns = 10_000_000_000
+gMode = 2; gWaitCalls = 0; gNonBlockingWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; gSleepCalls = 0; FakeClock.ns = 10_000_000_000
 let r2 = try! GuestAPI.runProgram("/bin/true", [], timeout: 5.0) { _, _ in }
 expect(!r2.timedOut && r2.exitCode == nil && r2.signal == nil && gKillCalls == 0 && gWaitCalls == 1,
        "case 2 unexpected: \\(r2) kills=\\(gKillCalls) waits=\\(gWaitCalls)")
 
 // 3. Monotonic timeout kills child and retries blocking waitpid across EINTR.
-gMode = 3; gWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; FakeClock.ns = 10_000_000_000
+gMode = 3; gWaitCalls = 0; gNonBlockingWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; gSleepCalls = 0; FakeClock.ns = 10_000_000_000
 let r3 = try! GuestAPI.runProgram("/bin/sleep", ["10"], timeout: 0.05) { _, _ in }
-expect(r3.timedOut && gKillCalls == 1 && gBlockingWaitCalls == 3,
-       "case 3 unexpected: \\(r3) kills=\\(gKillCalls) blocking=\\(gBlockingWaitCalls)")
+expect(r3.timedOut && gKillCalls == 1 && gNonBlockingWaitCalls == 5 && gSleepCalls == 5 && gBlockingWaitCalls == 3 && FakeClock.ns == 10_050_000_000,
+       "case 3 unexpected: \\(r3) kills=\\(gKillCalls) wnohang=\\(gNonBlockingWaitCalls) sleeps=\\(gSleepCalls) blocking=\\(gBlockingWaitCalls) clock=\\(FakeClock.ns)")
 
 // 4. Huge, infinite, zero, and NaN timeouts never trap.
-gMode = 4; gWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; FakeClock.ns = 10_000_000_000
+gMode = 4; gWaitCalls = 0; gNonBlockingWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; gSleepCalls = 0; FakeClock.ns = 10_000_000_000
 let r4a = try! GuestAPI.runProgram("/bin/true", [], timeout: 1e15) { _, _ in }
 expect(!r4a.timedOut && r4a.exitCode == 7, "case 4a unexpected: \\(r4a)")
 
-gMode = 4; gWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; FakeClock.ns = 10_000_000_000
+gMode = 4; gWaitCalls = 0; gNonBlockingWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; gSleepCalls = 0; FakeClock.ns = 10_000_000_000
 let r4b = try! GuestAPI.runProgram("/bin/true", [], timeout: .infinity) { _, _ in }
 expect(!r4b.timedOut && r4b.exitCode == 7, "case 4b unexpected: \\(r4b)")
 
-gMode = 3; gWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; FakeClock.ns = 10_000_000_000
+gMode = 3; gWaitCalls = 0; gNonBlockingWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; gSleepCalls = 0; FakeClock.ns = 10_000_000_000
 let r4c = try! GuestAPI.runProgram("/bin/true", [], timeout: .nan) { _, _ in }
-expect(r4c.timedOut && gKillCalls == 1 && gBlockingWaitCalls == 3, "case 4c unexpected: \\(r4c)")
+expect(r4c.timedOut && gKillCalls == 1 && gNonBlockingWaitCalls == 0 && gSleepCalls == 0 && gBlockingWaitCalls == 3 && FakeClock.ns == 10_000_000_000,
+       "case 4c unexpected: \\(r4c) wnohang=\\(gNonBlockingWaitCalls) sleeps=\\(gSleepCalls) clock=\\(FakeClock.ns)")
 
-gMode = 3; gWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; FakeClock.ns = 10_000_000_000
+gMode = 3; gWaitCalls = 0; gNonBlockingWaitCalls = 0; gBlockingWaitCalls = 0; gKillCalls = 0; gSleepCalls = 0; FakeClock.ns = 10_000_000_000
 let r4d = try! GuestAPI.runProgram("/bin/true", [], timeout: 0) { _, _ in }
-expect(r4d.timedOut && gKillCalls == 1 && gBlockingWaitCalls == 3, "case 4d unexpected: \\(r4d)")
+expect(r4d.timedOut && gKillCalls == 1 && gNonBlockingWaitCalls == 0 && gSleepCalls == 0 && gBlockingWaitCalls == 3 && FakeClock.ns == 10_000_000_000,
+       "case 4d unexpected: \\(r4d) wnohang=\\(gNonBlockingWaitCalls) sleeps=\\(gSleepCalls) clock=\\(FakeClock.ns)")
 
 print("process_run_deadline: ok")
 """

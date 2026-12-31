@@ -176,14 +176,44 @@ public class CompanionRemoteDeadlineTest {
     private static void testFramePayloadSlowDripShrinksDeadline() throws Exception {
         long[] clock = {0L};
         List<Integer> timeouts = new ArrayList<>();
+        final int headerBytes = 16 + 16;  // initial POWER + FRAME header
+        final int[] payloadReads = {0};
         byte[] stream = concat(powerRecord(0), frameRecord(16, 16, (byte) 0x7f), idtsRecord(42), powerRecord(1));
-        DripInputStream in = new DripInputStream(stream, 1, 100_000_000L, clock);
+        InputStream in = new InputStream() {
+            int pos;
+
+            @Override public int read() throws IOException {
+                byte[] one = new byte[1];
+                int n = read(one, 0, 1);
+                return n < 0 ? -1 : (one[0] & 0xff);
+            }
+
+            @Override public int read(byte[] b, int off, int len) {
+                if (pos >= stream.length) return -1;
+                int n;
+                if (pos < headerBytes) {
+                    // Deliver initial POWER and FRAME header immediately so the slow drip
+                    // happens inside the FRAME payload drain loop rather than during handshake.
+                    int untilPayload = headerBytes - pos;
+                    n = Math.min(Math.min(len, 16), untilPayload);
+                } else {
+                    ++payloadReads[0];
+                    clock[0] += 100_000_000L;
+                    n = Math.min(Math.min(len, 1), stream.length - pos);
+                }
+                System.arraycopy(stream, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+        };
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try {
             CompanionRemote.exchange(in, out, PanelLink.USAGE_HOME, timeouts::add, () -> clock[0], 1500);
             throw new AssertionError("expected SocketTimeoutException");
         } catch (SocketTimeoutException expected) {
-            check(in.reads == 15, "expected timeout after 15x100ms reads, got " + in.reads);
+            check(out.size() == 80, "expected IDNP(20)+KEY/IDTS(60) before frame timeout, out=" + out.size());
+            check(payloadReads[0] == 15, "expected 15 reads inside frame payload, got " + payloadReads[0]);
+            check(clock[0] == 1_500_000_000L, "expected timeout at 1500ms in frame payload, clock=" + clock[0]);
             check(timeouts.get(timeouts.size() - 1) == 100,
                     "expected final timeout 100ms, got " + timeouts);
         }

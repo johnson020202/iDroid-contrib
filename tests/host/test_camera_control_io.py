@@ -144,12 +144,17 @@ static int make_nonblocking_pair(int sv[2]) {
 #undef shutdown
 #undef poll
 
+struct alarm_ctx {
+  int stop_fd;
+  pthread_t target;
+};
+
 static void *alarm_thread(void *arg) {
-  int stop_fd = *(int *)arg;
+  const struct alarm_ctx *ctx = (const struct alarm_ctx *)arg;
   for (;;) {
-    struct pollfd p = {stop_fd, POLLIN, 0};
+    struct pollfd p = {ctx->stop_fd, POLLIN, 0};
     if (poll(&p, 1, 10) > 0) break;
-    kill(getpid(), SIGALRM);
+    (void)pthread_kill(ctx->target, SIGALRM);
   }
   return NULL;
 }
@@ -245,8 +250,9 @@ int main(void) {
     g_alarms = 0;
     g_poll_eintr_left = 0;
     g_poll_advance_ns = 0;
+    struct alarm_ctx actx = {stop[0], pthread_self()};
     pthread_t th;
-    assert(pthread_create(&th, NULL, alarm_thread, &stop[0]) == 0);
+    assert(pthread_create(&th, NULL, alarm_thread, &actx) == 0);
 
     uint64_t t0 = real_now_ns();
     int pr = torch_poll_wait(tv[0], POLLIN, 20000000ULL, NULL);
@@ -291,8 +297,9 @@ int main(void) {
     assert(make_nonblocking_pair(zv) == 0);
     assert(pipe(stop) == 0);
     g_alarms = 0;
+    struct alarm_ctx actx = {stop[0], pthread_self()};
     pthread_t ath, wth;
-    assert(pthread_create(&ath, NULL, alarm_thread, &stop[0]) == 0);
+    assert(pthread_create(&ath, NULL, alarm_thread, &actx) == 0);
     assert(pthread_create(&wth, NULL, fragmented_writer, &zv[1]) == 0);
     float out = 0.0f;
     BOOL ok = readHandshakeFloat(zv[0], &out);

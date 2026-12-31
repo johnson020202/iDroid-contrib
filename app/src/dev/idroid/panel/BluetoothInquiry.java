@@ -116,8 +116,13 @@ final class BluetoothInquiry extends BroadcastReceiver {
             else if (receiver.started) Os.poll(fds, BluetoothDiscovery.SCAN_MS);
         } finally {
             receiver.stopped = true;
-            context.unregisterReceiver(receiver);
-            receiver.cancelRadio(adapter);
+            try {
+                context.unregisterReceiver(receiver);
+            } catch (IllegalArgumentException ignored) {
+                // Already unregistered during teardown; still stop any active discovery below.
+            } finally {
+                receiver.cancelRadio(adapter);
+            }
         }
     }
 

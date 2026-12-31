@@ -282,11 +282,12 @@ int main(void) {
   int flags_before = fcntl(sv[0], F_GETFL, 0);
   assert(flags_before >= 0 && (flags_before & O_NONBLOCK) == 0);
   size_t large_len = 512 * 1024;
+  size_t slow_sink_len = 1024 * 20;
   uint8_t *large_send = (uint8_t *)malloc(large_len);
-  uint8_t *slow_sink = (uint8_t *)malloc(1024);
+  uint8_t *slow_sink = (uint8_t *)malloc(slow_sink_len);
   assert(large_send != NULL && slow_sink != NULL);
   memset(large_send, 0x33, large_len);
-  struct IoArgs slow_rargs = {sv[1], slow_sink, 1024 * 20, 50, 1024, 20};
+  struct IoArgs slow_rargs = {sv[1], slow_sink, slow_sink_len, 50, 1024, 20};
   t0 = clock_socket_monotonic_us();
   assert(pthread_create(&th, NULL, delayed_reader, &slow_rargs) == 0);
   errno = 0;

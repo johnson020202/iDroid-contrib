@@ -242,7 +242,11 @@ void write_event(Writer& out, const Queued& q, const char* paths, bool compact, 
 void drain(int fd) {
   const int saved = errno;
   char bell;
-  while (recv(fd, &bell, sizeof bell, MSG_DONTWAIT) >= 0) {}
+  for (;;) {
+    if (recv(fd, &bell, sizeof bell, MSG_DONTWAIT) >= 0) continue;
+    if (errno == EINTR) continue;
+    break;
+  }
   errno = saved;
 }
 

@@ -111,8 +111,8 @@ struct Runner {
         }
         check(failed, "persistently registered app must fail after two attempts")
         check(g_unregisterCalls == 2, "backward jump should still stop at 2 attempts, got \(g_unregisterCalls)")
-        // 2.5 s / 0.1 s = 25 sleeps per attempt; allow +1 for floating-point rounding.
-        check(FakeThread.sleeps.count <= 52, "backward jump stalled polling: \(FakeThread.sleeps.count) sleeps")
+        // 2.5 s / 0.1 s = 25 exact monotonic sleeps per attempt (50 total).
+        check(FakeThread.sleeps.count == 50, "backward jump stalled polling: \(FakeThread.sleeps.count) sleeps")
 
         // 3. Exact boundary: 2.5 s monotonic elapsed retries once, then fails at 2.5 s on attempt 2.
         resetState()
@@ -124,8 +124,8 @@ struct Runner {
         }
         check(failedAtBoundary, "boundary test should fail after 2 attempts")
         check(g_unregisterCalls == 2, "boundary test should unregister twice")
-        check(FakeThread.sleeps.count >= 50 && FakeThread.sleeps.count <= 52,
-              "boundary test expected ~50 sleeps, got \(FakeThread.sleeps.count)")
+        check(FakeThread.sleeps.count == 50,
+              "boundary test expected exact 50 sleeps, got \(FakeThread.sleeps.count)")
 
         print("system_app_unregister_monotonic: all passed")
     }

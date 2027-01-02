@@ -184,7 +184,7 @@ final class WifiLink {
                 if (cancelled) {
                     try {
                         cm.unregisterNetworkCallback(cb);
-                    } catch (SecurityException ignored) {
+                    } catch (IllegalArgumentException | SecurityException ignored) {
                     }
                     return;
                 }
@@ -221,29 +221,53 @@ final class WifiLink {
         filter.addAction(WifiManager.RSSI_CHANGED_ACTION);
         filter.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION);
         filter.addAction(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
-        if (Build.VERSION.SDK_INT >= 33)
-            app.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED);
-        else
-            app.registerReceiver(r, filter);
+        boolean ok = false;
+        try {
+            if (Build.VERSION.SDK_INT >= 33)
+                app.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED);
+            else
+                app.registerReceiver(r, filter);
 
-        Thread t = new Thread(this::run, "wifi-link");
-        synchronized (lock) {
-            cancelled = !started;
-            if (!cancelled) {
-                receiver = r;
-                worker = t;
+            Thread t = new Thread(this::run, "wifi-link");
+            synchronized (lock) {
+                cancelled = !started;
+                if (!cancelled) {
+                    receiver = r;
+                    worker = t;
+                }
+            }
+            if (cancelled) {
+                ok = true;
+                try {
+                    app.unregisterReceiver(r);
+                } catch (IllegalArgumentException ignored) {
+                }
+                return;
+            }
+
+            // Publish the primary Wi-Fi state and start the worker before querying scan results
+            // so ikernel's initial wifi::wait_for_report() receives the link state right away.
+            publish();
+            t.start();
+            ok = true;
+            publishScans(false);
+        } finally {
+            if (!ok) rollbackFailedStart();
+        }
+    }
+
+    private void rollbackFailedStart() {
+        synchronized (WifiLink.class) {
+            if (instance == this) {
+                instance = null;
+                HostPrivilege.onWifiLinkStopped();
+            }
+            synchronized (lock) {
+                started = false;
+                lock.notifyAll();
             }
         }
-        if (cancelled) {
-            app.unregisterReceiver(r);
-            return;
-        }
-
-        // Publish the primary Wi-Fi state and start the worker before querying scan results
-        // so ikernel's initial wifi::wait_for_report() receives the link state right away.
-        publish();
-        t.start();
-        publishScans(false);
+        shutdown();
     }
 
     private void shutdown() {

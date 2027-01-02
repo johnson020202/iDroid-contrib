@@ -91,6 +91,9 @@ STUBS.update({
         public final android.net.ConnectivityManager cm = new android.net.ConnectivityManager();
         public final android.net.wifi.WifiManager wm = new android.net.wifi.WifiManager();
         public BroadcastReceiver receiver;
+        public boolean rejectReceiver;
+        public boolean throwIllegalArgOnUnregister;
+        public Runnable duringRegisterReceiver;
         public Context getApplicationContext() { return this; }
         public String getPackageName() { return "dev.idroid.panel"; }
         public android.content.ContentResolver getContentResolver() { return resolver; }
@@ -99,8 +102,19 @@ STUBS.update({
             if (type.isInstance(ops)) return type.cast(ops);
             return type.cast(type.isInstance(cm) ? cm : wm);
         }
-        public void registerReceiver(BroadcastReceiver r, IntentFilter f, int... flags) { receiver = r; }
-        public void unregisterReceiver(BroadcastReceiver r) { if (receiver == r) receiver = null; }
+        public void registerReceiver(BroadcastReceiver r, IntentFilter f, int... flags) {
+            Runnable hook = duringRegisterReceiver; duringRegisterReceiver = null;
+            if (hook != null) hook.run();
+            if (rejectReceiver) throw new SecurityException("receiver limit reached");
+            receiver = r;
+        }
+        public void unregisterReceiver(BroadcastReceiver r) {
+            if (receiver == r) receiver = null;
+            if (throwIllegalArgOnUnregister) {
+                throwIllegalArgOnUnregister = false;
+                throw new IllegalArgumentException("Receiver not registered");
+            }
+        }
     """,
     "android.content.BroadcastReceiver": "public void onReceive(Context c, Intent i) {}",
     "android.content.Intent": 'public String getAction() { return "scan"; }',
@@ -124,6 +138,7 @@ STUBS.update({
         public Network active;
         public NetworkCallback callback;
         public boolean rejectRegistration;
+        public boolean throwIllegalArgOnUnregister;
         public Runnable duringRegister, duringSeed;
         public final java.util.Set<NetworkCallback> registered =
                 java.util.Collections.synchronizedSet(new java.util.HashSet<>());
@@ -143,6 +158,12 @@ STUBS.update({
             if (hook != null) hook.run();
         }
         public void unregisterNetworkCallback(NetworkCallback c) {
+            if (throwIllegalArgOnUnregister) {
+                throwIllegalArgOnUnregister = false;
+                registered.remove(c);
+                if (callback == c) callback = null;
+                throw new IllegalArgumentException("NetworkCallback was not registered");
+            }
             if (!registered.remove(c)) throw new AssertionError("duplicate unregister");
             if (callback == c) callback = null;
         }
@@ -269,9 +290,10 @@ STUBS.update({
     """,
     "dev.idroid.panel.HostPrivilege": """
         static boolean available;
+        static int stoppedCount;
         static java.util.List<android.net.wifi.ScanResult> privilegedScans;
         static void onWifiLinkStarted(android.content.Context c) {}
-        static void onWifiLinkStopped() {}
+        static void onWifiLinkStopped() { stoppedCount++; }
         static boolean isAvailable() { return available; }
         static boolean startWifiScan() { return false; }
         static android.net.wifi.WifiInfo getPrivilegedConnectionInfo() { return null; }
@@ -388,6 +410,97 @@ public class WifiReplay {
         }
         if (app.cm.registered.size() != 1 || !app.cm.registered.contains(app.cm.callback))
             throw new AssertionError("leaked or removed the wrong callback");
+    }
+
+    static void startupRollback() throws Exception {
+        app.fine = true;
+        app.cm.active = wifi;
+        app.wm.level = -58;
+        try {
+            // A: registerReceiver throws -> callback and instance must roll back so restart works.
+            HostPrivilege.stoppedCount = 0;
+            app.rejectReceiver = true;
+            boolean threw = false;
+            try {
+                WifiLink.start(app);
+            } catch (SecurityException expected) {
+                threw = true;
+            }
+            if (!threw) throw new AssertionError("expected SecurityException from registerReceiver");
+            if (!app.cm.registered.isEmpty() || app.receiver != null)
+                throw new AssertionError("leaked callback or receiver after failed registerReceiver");
+            if (HostPrivilege.stoppedCount != 1)
+                throw new AssertionError("expected HostPrivilege.onWifiLinkStopped once on rollback, got "
+                        + HostPrivilege.stoppedCount);
+            app.rejectReceiver = false;
+            WifiLink.start(app);
+            snapshot(true);
+            WifiLink.stop();
+
+            // B: concurrent stop during registerNetworkCallback + IllegalArgumentException on unregister.
+            app.cm.duringRegister = () -> {
+                WifiLink.stop();
+                app.cm.throwIllegalArgOnUnregister = true;
+            };
+            WifiLink.start(app);
+            if (app.cm.throwIllegalArgOnUnregister)
+                throw new AssertionError("expected unregisterNetworkCallback to run in Case B");
+            if (!app.cm.registered.isEmpty() || app.receiver != null)
+                throw new AssertionError("leaked registration after concurrent stop in registerNetworkCallback");
+
+            // C: concurrent stop during registerReceiver + IllegalArgumentException on unregister.
+            app.duringRegisterReceiver = () -> {
+                WifiLink.stop();
+                app.throwIllegalArgOnUnregister = true;
+            };
+            WifiLink.start(app);
+            if (app.throwIllegalArgOnUnregister)
+                throw new AssertionError("expected unregisterReceiver to run in Case C");
+            if (!app.cm.registered.isEmpty() || app.receiver != null)
+                throw new AssertionError("leaked registration after concurrent stop in registerReceiver");
+
+            // D: concurrent stop + restart during registerReceiver, then first throws SecurityException.
+            // Only the failed first session's callback may be removed; the replacement must stay live.
+            CountDownLatch entering = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
+            app.duringRegisterReceiver = () -> {
+                entering.countDown();
+                await(resume);
+                throw new SecurityException("stale session receiver failed");
+            };
+            FutureTask<Void> stale = new FutureTask<>(() -> { WifiLink.start(app); return null; });
+            new Thread(stale).start();
+            try {
+                await(entering);
+                WifiLink.stop();
+                HostPrivilege.stoppedCount = 0;
+                WifiLink.start(app);
+                snapshot(true);
+            } finally {
+                resume.countDown();
+            }
+            boolean staleThrew = false;
+            try {
+                stale.get(5, TimeUnit.SECONDS);
+            } catch (ExecutionException expected) {
+                if (!(expected.getCause() instanceof SecurityException)) throw expected;
+                staleThrew = true;
+            }
+            if (!staleThrew) throw new AssertionError("stale registerReceiver should propagate SecurityException");
+            if (app.cm.registered.size() != 1 || app.receiver == null)
+                throw new AssertionError("rollback disturbed replacement session");
+            if (HostPrivilege.stoppedCount != 0)
+                throw new AssertionError("rollback stopped replacement HostPrivilege session");
+        } finally {
+            app.rejectReceiver = false;
+            app.throwIllegalArgOnUnregister = false;
+            app.cm.throwIllegalArgOnUnregister = false;
+            app.duringRegisterReceiver = null;
+            app.cm.duringRegister = null;
+            WifiLink.stop();
+        }
+        if (!app.cm.registered.isEmpty() || app.receiver != null)
+            throw new AssertionError("leaked registration after startupRollback");
     }
 
     // The callback has started but has not supplied anything yet. The initial
@@ -626,6 +739,10 @@ public class WifiReplay {
                 scanPrivacy();
                 return;
             }
+            if (args.length == 1 && args[0].equals("startup-rollback")) {
+                startupRollback();
+                return;
+            }
             if (args.length == 1 && args[0].equals("legacy-location")) {
                 legacyLocationCheck();
                 return;
@@ -748,6 +865,9 @@ class WifiLinkTest(unittest.TestCase):
 
     def test_session_callbacks(self):
         subprocess.run(self.replay, check=True, timeout=20)
+
+    def test_startup_rollback_and_guards(self):
+        subprocess.run([*self.replay, "startup-rollback"], check=True, timeout=20)
 
     def test_scan_gate(self):
         subprocess.run([*self.replay, "scan-gate"], check=True, timeout=20)

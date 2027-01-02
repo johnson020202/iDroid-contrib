@@ -74,6 +74,10 @@ final class FakeURLSession {
 
 func fakeWait() -> DispatchTimeoutResult {
     gWaitCalls += 1
+    if gWaitCalls > 64 {
+        fputs("FAIL: fakeWait exceeded 64 calls (deadline regression?)\\n", stderr)
+        exit(1)
+    }
     FakeClock.ns = FakeClock.ns &+ gStepNs
     if let task = gActiveTask {
         task.countOfBytesReceived = Int64(gWaitCalls)

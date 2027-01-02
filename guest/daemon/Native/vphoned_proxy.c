@@ -137,11 +137,47 @@ static void pause_before_retry(void) {
 static void stop_worker(pid_t pid, int write_fd) {
     close(write_fd);
     kill(pid, SIGTERM);
-    for (int tries = 0; tries < 30; tries++) {
-        pid_t waited = waitpid(pid, NULL, WNOHANG);
+    struct timespec now, deadline;
+    int have_deadline = clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
+    if (have_deadline) deadline.tv_sec += 3;
+    for (int tries = 0; ; ) {
+        pid_t waited;
+        do {
+            waited = waitpid(pid, NULL, WNOHANG);
+        } while (waited < 0 && errno == EINTR);
         if (waited == pid || (waited < 0 && errno == ECHILD)) return;
         struct timespec delay = {.tv_sec = 0, .tv_nsec = 100000000};
-        nanosleep(&delay, NULL);
+        if (have_deadline) {
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) break;
+            if (now.tv_sec > deadline.tv_sec ||
+                (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+                break;
+            }
+            time_t sec = deadline.tv_sec - now.tv_sec;
+            long nsec = deadline.tv_nsec - now.tv_nsec;
+            if (nsec < 0) {
+                sec--;
+                nsec += 1000000000L;
+            }
+            if (sec == 0 && nsec < delay.tv_nsec) delay.tv_nsec = nsec;
+        } else if (tries++ >= 30) {
+            break;
+        }
+        struct timespec rem = {0, 0};
+        while (nanosleep(&delay, &rem) < 0 && errno == EINTR) {
+            do {
+                waited = waitpid(pid, NULL, WNOHANG);
+            } while (waited < 0 && errno == EINTR);
+            if (waited == pid || (waited < 0 && errno == ECHILD)) return;
+            if (have_deadline) {
+                if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+                    now.tv_sec > deadline.tv_sec ||
+                    (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+                    break;
+                }
+            }
+            delay = rem;
+        }
     }
     kill(pid, SIGKILL);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}

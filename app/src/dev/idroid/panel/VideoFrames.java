@@ -82,17 +82,54 @@ final class VideoFrames implements Closeable {
         }
     }
 
+    static void writePlane(FileDescriptor peerFd, FileDescriptor memory, ByteBuffer data, long offset)
+            throws IOException, ErrnoException {
+        while (data.hasRemaining()) {
+            int n;
+            try {
+                n = memory == null ? Os.write(peerFd, data) : Os.pwrite(memory, data, offset);
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.EINTR) continue;
+                throw e;
+            }
+            if (n <= 0) throw new IOException("Short video write");
+            offset += n;
+        }
+    }
+
+    static int readClaim(FileDescriptor fd, byte[] claim) throws IOException, ErrnoException {
+        while (true) {
+            try {
+                return Os.read(fd, claim, 0, 1);
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.EINTR) continue;
+                throw e;
+            }
+        }
+    }
+
+    static void closeFds(FileDescriptor[] fds) throws ErrnoException {
+        if (fds == null) return;
+        ErrnoException first = null;
+        for (FileDescriptor fd : fds) {
+            if (fd == null) continue;
+            try {
+                Os.close(fd);
+            } catch (ErrnoException e) {
+                if (first == null) first = e;
+                else first.addSuppressed(e);
+            }
+        }
+        if (first != null) throw first;
+    }
+
     private void plane(FileDescriptor memory, ByteBuffer data, long offset) throws IOException, ErrnoException {
         if (memory != null && mapped != null) {
             mapped.position((int) offset);
             mapped.put(data);
             return;
         }
-        while (data.hasRemaining()) {
-            int n = memory == null ? Os.write(peer.getFileDescriptor(), data) : Os.pwrite(memory, data, offset);
-            if (n <= 0) throw new IOException("Short video write");
-            offset += n;
-        }
+        writePlane(peer.getFileDescriptor(), memory, data, offset);
     }
 
     // A camera-style interleaved Cb view can end one component short.
@@ -142,7 +179,7 @@ final class VideoFrames implements Closeable {
                 check(memory, start, offset);
                 // The kernel can reclaim the token before the first write.
                 // Once claimed, hold the read end until all writes stop.
-                if (Os.read(fds[0], claim, 0, 1) != 1 || claim[0] != 1)
+                if (readClaim(fds[0], claim) != 1 || claim[0] != 1)
                     throw new IOException("Cancelled surface write");
             }
             if (raw != null || width != stream.width) {
@@ -180,7 +217,7 @@ final class VideoFrames implements Closeable {
                 }
             }
         } finally {
-            if (fds != null) for (FileDescriptor fd : fds) Os.close(fd);
+            closeFds(fds);
         }
         if (mode == 1) {
             out.writeInt(1);

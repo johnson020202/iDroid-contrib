@@ -31,6 +31,7 @@ import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
+import java.util.function.BooleanSupplier;
 
 /** Hardware video sessions on an app-private socket. */
 final class VideoDecoderLink implements Closeable {
@@ -364,6 +365,22 @@ final class VideoDecoderLink implements Closeable {
         return false;
     }
 
+    static int pollInput(StructPollfd[] poll, int timeoutMs, BooleanSupplier isClosed) throws ErrnoException {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        while (true) {
+            if (isClosed.getAsBoolean()) return 0;
+            long left = deadline - SystemClock.elapsedRealtime();
+            if (left <= 0) return 0;
+            poll[0].revents = 0;
+            try {
+                return Os.poll(poll, (int) Math.min(left, Integer.MAX_VALUE));
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.EINTR) continue;
+                throw e;
+            }
+        }
+    }
+
     private final class Session {
         private boolean decodeOrder;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -418,7 +435,7 @@ final class VideoDecoderLink implements Closeable {
                 }
                 while (!closed) {
                     // 暂停时只延长两次请求间的等待，读半包或写回受阻仍按 5 秒超时。
-                    if (Os.poll(poll, PAUSE_MS) == 0 || closed) return;
+                    if (pollInput(poll, PAUSE_MS, () -> closed) == 0 || closed) return;
                     int size = stream.readSample();
                     if (closed) return;
                     if (stream.aerial) {

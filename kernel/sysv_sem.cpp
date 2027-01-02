@@ -82,18 +82,6 @@ bool permitted(const Info& i, const proc::Cred& c, int mask) {
   return ((i.mode >> shift) & mask) == mask;
 }
 
-proc::Cred snapshot_cred(const proc::Cred& live) {
-  proc::Cred snap{};
-  uint32_t list[16];
-  const uint32_t n = proc::group_list(live, list);
-  snap.euid = __atomic_load_n(&live.euid, __ATOMIC_RELAXED);
-  snap.egid = list[0];
-  snap.ngroups = n > 1 ? n - 1 : 0;
-  for (uint32_t i = 1; i < n; ++i) snap.groups[i - 1] = list[i];
-  snap.groups_seq = 0;
-  return snap;
-}
-
 void clear_undo(int id, int index = -1) {
   for (auto& u : table->undo)
     if (u.pid && u.id == id && (index < 0 || index == u.index)) u = {};
@@ -145,7 +133,7 @@ void release(int32_t pid) {
 }
 
 Sys get(int32_t key, int count, int flags) {
-  const proc::Cred cred = snapshot_cred(proc::cred());
+  const proc::Cred cred = proc::snapshot_cred();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
   SemSet* empty = nullptr;
@@ -179,7 +167,7 @@ Sys get(int32_t key, int count, int flags) {
 }
 
 Sys control(int id, int index, int command, uint64_t arg) {
-  const proc::Cred cred = snapshot_cred(proc::cred());
+  const proc::Cred cred = proc::snapshot_cred();
   const int32_t pid = proc::self_pid();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
@@ -243,7 +231,7 @@ Sys operate(int id, uint64_t addr, int count) {
   if (count < 0 || count > kOps) return Sys::fail(kTooBig);
   Op ops[kOps];
   if (count && !trap::copy_in(ops, addr, count * sizeof(Op))) return Sys::fail(d::EFAULT_);
-  const proc::Cred cred = snapshot_cred(proc::cred());
+  const proc::Cred cred = proc::snapshot_cred();
   const int32_t pid = proc::self_pid();
   ThreadHost* th = current_thread();
   Waiter* waiter = nullptr;

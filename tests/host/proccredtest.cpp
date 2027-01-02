@@ -524,6 +524,83 @@ int main() {
     }
   }
 
+  // snapshot_cred holds the process lock so UID, GID, and groups match one committed state.
+  {
+    const uint32_t wheel_only[] = {0};
+    const uint32_t user_groups[] = {20, 80};
+    proc::cred() = {0, 0, 0, 0, 0, 0, false};
+    check(proc::set_groups(wheel_only, 1) == 0, "seed wheel group for snapshot_cred test");
+    second_reached = second_locked = second_done = false;
+    proc::Cred snap{};
+    real_lock(process_lock);
+    std::thread reader([&] {
+      role = 2;
+      snap = proc::snapshot_cred();
+      std::lock_guard<std::mutex> hold(mutex);
+      second_reached = second_done = true;
+      changed.notify_all();
+    });
+    {
+      std::unique_lock<std::mutex> hold(mutex);
+      changed.wait(hold, [] { return second_reached; });
+      ran_early = second_done;
+      proc::cred() = {501, 501, 501, 20, 20, 20, true};
+      proc::cred().ngroups = 2;
+      proc::cred().groups[0] = 20;
+      proc::cred().groups[1] = 80;
+      proc::cred().groups_seq = 1;  // Even odd seq on live cred must be normalized in snapshot.
+    }
+    process_lock->unlock();
+    reader.join();
+    proc::cred().groups_seq = 2;
+    check(!ran_early && snap.euid == 501 && snap.egid == 20 && snap.sugid &&
+              groups_are(snap, {20, 80}) && snap.groups_seq == 0,
+          "snapshot_cred waits for the process lock and copies the committed state");
+
+    // Assumed thread-local identities are returned by snapshot_cred with groups_seq cleared.
+    proc::cred() = root;
+    check(proc::assume_identity(501, 20) == 0, "assume identity for snapshot_cred test");
+    snap = proc::snapshot_cred();
+    check(snap.euid == 501 && snap.egid == 20 && snap.groups_seq == 0 &&
+              groups_are(snap, {}),
+          "snapshot_cred captures the assumed thread-local identity");
+    check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0,
+          "clear assumed identity after snapshot_cred test");
+
+    // Concurrent 0:0 -> set_groups({20,80}) + setgid(20) -> setuid(501) transitions must never
+    // expose the impossible 501:0 combination or stale group 0 alongside euid 501.
+    proc::cred() = {0, 0, 0, 0, 0, 0, false};
+    check(proc::set_groups(wheel_only, 1) == 0, "reset wheel group before concurrent snapshot test");
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 50000; ++i) {
+        proc::Cred out{};
+        proc::set_groups(user_groups, 2);
+        proc::set_ids(true, cred::kSet, 20, 0, &out);
+        proc::set_ids(false, cred::kSet, 501, 0, &out);
+        real_lock(process_lock);
+        proc::cred() = {0, 0, 0, 0, 0, 0, false};
+        proc::cred().ngroups = 1;
+        proc::cred().groups[0] = 0;
+        proc::cred().groups_seq = 0;
+        process_lock->unlock();
+      }
+      stop.store(true, std::memory_order_release);
+    });
+    bool torn_uid_gid = false;
+    while (!stop.load(std::memory_order_acquire)) {
+      const proc::Cred s = proc::snapshot_cred();
+      const bool s_root_wheel = s.euid == 0 && s.egid == 0 && groups_are(s, {0});
+      const bool s_root_user_groups = s.euid == 0 && s.egid == 0 && groups_are(s, {20, 80});
+      const bool s_root_gid20 = s.euid == 0 && s.egid == 20 && groups_are(s, {20, 80});
+      const bool s_user_gid20 = s.euid == 501 && s.egid == 20 && groups_are(s, {20, 80});
+      torn_uid_gid |= !(s.groups_seq == 0 &&
+                        (s_root_wheel || s_root_user_groups || s_root_gid20 || s_user_gid20));
+    }
+    writer.join();
+    check(!torn_uid_gid, "concurrent snapshot_cred never mixes new euid with old gid or groups");
+  }
+
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }

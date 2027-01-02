@@ -12,11 +12,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "../../kernel/darwin.h"
@@ -31,6 +33,11 @@
 namespace idroid {
 static proc::Cred g_cred{1000, 1000, 1000, 1000, 1000, 1000};
 static thread_local proc::Cred* t_cred = nullptr;
+static thread_local bool t_pause_snapshot = false;
+static std::mutex g_snap_mu;
+static std::condition_variable g_snap_cv;
+static bool g_snap_entered = false;
+static bool g_snap_release = false;
 static int32_t g_pid = 100;
 static bool g_proc_ending = false;
 static bool g_fail_copy_in = false;
@@ -44,6 +51,17 @@ static bool g_page_used[kArenaPages];
 
 namespace proc {
 Cred& cred() { return t_cred ? *t_cred : g_cred; }
+Cred snapshot_cred() {
+  if (t_pause_snapshot) {
+    std::unique_lock<std::mutex> hold(g_snap_mu);
+    g_snap_entered = true;
+    g_snap_cv.notify_all();
+    g_snap_cv.wait_for(hold, std::chrono::seconds(2), [] { return g_snap_release; });
+  }
+  Cred snap = cred();
+  snap.groups_seq = 0;
+  return snap;
+}
 int32_t self_pid() { return g_pid; }
 bool ending() { return g_proc_ending; }
 }  // namespace proc
@@ -450,50 +468,82 @@ static void check_snapshot_before_lock() {
 
   auto verify_no_lock_stall = [&](const char* label, auto call_fn) {
     proc::Cred spinner{2000, 2000, 2000, 2000, 2000, 2000, false, 1, {3000}, 1};
-    std::atomic<bool> started{false};
-    std::atomic<bool> done{false};
-    std::atomic<int> call_err{-1};
+    {
+      std::lock_guard<std::mutex> hold(g_snap_mu);
+      g_snap_entered = false;
+      g_snap_release = false;
+    }
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    bool reader_done = false;
+    int call_err = -1;
     std::thread reader([&] {
       t_cred = &spinner;
-      started.store(true, std::memory_order_release);
-      call_err.store(call_fn(), std::memory_order_release);
-      done.store(true, std::memory_order_release);
+      t_pause_snapshot = true;
+      int err = call_fn();
+      t_pause_snapshot = false;
       t_cred = nullptr;
+      std::lock_guard<std::mutex> hold(done_mu);
+      call_err = err;
+      reader_done = true;
+      done_cv.notify_all();
     });
-    while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    bool entered = false;
+    {
+      std::unique_lock<std::mutex> hold(g_snap_mu);
+      entered = g_snap_cv.wait_for(hold, std::chrono::seconds(2), [] { return g_snap_entered; });
+    }
+    check(entered, "shm reader paused inside proc::snapshot_cred");
 
     proc::Cred owner{1000, 1000, 1000, 3000, 3000, 3000};
-    std::atomic<bool> owner_done{false};
-    std::atomic<int> owner_err{-1};
+    std::mutex owner_mu;
+    std::condition_variable owner_cv;
+    bool owner_done = false;
+    int owner_err = -1;
     std::thread other([&] {
       t_cred = &owner;
       ShmInfo st{};
-      owner_err.store(sv::control(id, 2 /*IPC_STAT*/, reinterpret_cast<uint64_t>(&st)).err,
-                      std::memory_order_release);
-      owner_done.store(true, std::memory_order_release);
+      int err = sv::control(id, 2 /*IPC_STAT*/, reinterpret_cast<uint64_t>(&st)).err;
       t_cred = nullptr;
+      std::lock_guard<std::mutex> hold(owner_mu);
+      owner_err = err;
+      owner_done = true;
+      owner_cv.notify_all();
     });
-    for (int i = 0; i < 100 && !owner_done.load(std::memory_order_acquire); ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    const bool unblocked = owner_done.load(std::memory_order_acquire);
-    check(unblocked && owner_err.load(std::memory_order_acquire) == 0, label);
+    bool unblocked = false;
+    {
+      std::unique_lock<std::mutex> hold(owner_mu);
+      unblocked = owner_cv.wait_for(hold, std::chrono::milliseconds(500),
+                                    [&] { return owner_done; });
+    }
+    check(unblocked && owner_err == 0, label);
 
+    {
+      std::lock_guard<std::mutex> hold(g_snap_mu);
+      g_snap_release = true;
+      g_snap_cv.notify_all();
+    }
+    bool finished = false;
+    {
+      std::unique_lock<std::mutex> hold(done_mu);
+      finished = done_cv.wait_for(hold, std::chrono::milliseconds(500),
+                                  [&] { return reader_done; });
+    }
     __atomic_store_n(&spinner.groups_seq, 2, __ATOMIC_RELEASE);
     other.join();
     reader.join();
-    check(done.load(std::memory_order_acquire) && call_err.load(std::memory_order_acquire) == 0,
-          "spinning shm reader completes once groups_seq turns even");
+    check(finished && call_err == 0,
+          "shm reader completes without touching live groups_seq after snapshot_cred");
   };
 
-  verify_no_lock_stall("sysv_shm::get does not hold table lock during groups_seq spin",
+  verify_no_lock_stall("sysv_shm::get calls proc::snapshot_cred before locking table",
                        [&] { return sv::get(0x4344, 0, 0400).err; });
-  verify_no_lock_stall("sysv_shm::control does not hold table lock during groups_seq spin",
+  verify_no_lock_stall("sysv_shm::control calls proc::snapshot_cred before locking table",
                        [&] {
                          ShmInfo st{};
                          return sv::control(id, 2 /*IPC_STAT*/, reinterpret_cast<uint64_t>(&st)).err;
                        });
-  verify_no_lock_stall("sysv_shm::attach does not hold table lock during groups_seq spin",
+  verify_no_lock_stall("sysv_shm::attach calls proc::snapshot_cred before locking table",
                        [&] {
                          auto a = sv::attach(id, 0, 010000 /*SHM_RDONLY*/);
                          if (a.err) return a.err;

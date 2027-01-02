@@ -101,6 +101,7 @@ STUBS = {
         public static final java.io.FileDescriptor WAKE_R = new java.io.FileDescriptor();
         public static final java.io.FileDescriptor WAKE_W = new java.io.FileDescriptor();
         public static volatile int pollCalls;
+        public static volatile Thread lastPollThread;
         public static volatile int pollEintrsLeft;
         public static volatile boolean injectStaleHupOnEintr;
         public static volatile int nonEintrPollErrno;
@@ -116,7 +117,7 @@ STUBS = {
         public static final java.util.List<Integer> writeLens =
                 java.util.Collections.synchronizedList(new java.util.ArrayList<Integer>());
         public static void reset() {
-            pollCalls = 0; pollEintrsLeft = 0; injectStaleHupOnEintr = false;
+            pollCalls = 0; lastPollThread = null; pollEintrsLeft = 0; injectStaleHupOnEintr = false;
             nonEintrPollErrno = 0; wakePollLatch = null; writeDoneLatch = null;
             stopAfterEintr = false; onEintr = null;
             demandReadCalls = 0; demandReadEintrsLeft = 0; provideDemandByte = false;
@@ -137,6 +138,7 @@ STUBS = {
         }
         public static void close(java.io.FileDescriptor fd) throws ErrnoException {}
         public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException {
+            lastPollThread = Thread.currentThread();
             int n = ++pollCalls;
             if (nonEintrPollErrno != 0) throw new ErrnoException("poll", nonEintrPollErrno);
             if (pollEintrsLeft > 0) {
@@ -257,11 +259,16 @@ public class Probe {
 
         // 2. EINTR arriving after focus(false) must exit promptly instead of re-entering poll.
         Os.reset(); Log.warnings = 0;
+        CountDownLatch eintrSeen = new CountDownLatch(1);
         MicLink mic2 = new MicLink(new MainActivity());
         Os.pollEintrsLeft = 1;
-        Os.onEintr = () -> mic2.focus(false);
+        Os.onEintr = () -> { mic2.focus(false); eintrSeen.countDown(); };
         mic2.focus(true);
-        Thread.sleep(150);
+        check(eintrSeen.await(3, TimeUnit.SECONDS), "expected EINTR during poll in case 2");
+        Thread worker2 = Os.lastPollThread;
+        check(worker2 != null, "expected poll worker thread in case 2");
+        worker2.join(3000);
+        check(!worker2.isAlive(), "expected poll worker thread to exit after focus(false)");
         check(Os.pollCalls == 1, "expected poll loop to exit after focus(false), got " + Os.pollCalls);
         check(Log.warnings == 0, "expected no warning when stopped on EINTR, got " + Log.warnings);
 
@@ -270,8 +277,13 @@ public class Probe {
         MicLink mic3 = new MicLink(new MainActivity());
         Os.nonEintrPollErrno = 5; // EIO
         mic3.focus(true);
-        Thread.sleep(150);
+        long deadline3 = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (Log.warnings == 0 && System.nanoTime() < deadline3) {
+            Thread.sleep(10);
+        }
         mic3.focus(false);
+        Thread worker3 = Os.lastPollThread;
+        if (worker3 != null) worker3.join(3000);
         check(Log.warnings >= 1, "expected warning on non-EINTR poll error");
 
         System.out.println("mic_link_eintr: ok");

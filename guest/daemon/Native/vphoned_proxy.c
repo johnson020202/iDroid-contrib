@@ -169,14 +169,25 @@ static void stop_worker(pid_t pid, int write_fd) {
                 waited = waitpid(pid, NULL, WNOHANG);
             } while (waited < 0 && errno == EINTR);
             if (waited == pid || (waited < 0 && errno == ECHILD)) return;
+            delay = rem;
             if (have_deadline) {
                 if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
                     now.tv_sec > deadline.tv_sec ||
                     (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
                     break;
                 }
+                time_t rem_sec = deadline.tv_sec - now.tv_sec;
+                long rem_nsec = deadline.tv_nsec - now.tv_nsec;
+                if (rem_nsec < 0) {
+                    rem_sec--;
+                    rem_nsec += 1000000000L;
+                }
+                if (delay.tv_sec > rem_sec ||
+                    (delay.tv_sec == rem_sec && delay.tv_nsec > rem_nsec)) {
+                    delay.tv_sec = rem_sec;
+                    delay.tv_nsec = rem_nsec;
+                }
             }
-            delay = rem;
         }
     }
     kill(pid, SIGKILL);

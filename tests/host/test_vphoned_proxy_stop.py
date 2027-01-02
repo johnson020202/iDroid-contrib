@@ -40,34 +40,53 @@ static long elapsed_ms(struct timespec a, struct timespec b) {
     return (long)((b.tv_sec - a.tv_sec) * 1000L + (b.tv_nsec - a.tv_nsec) / 1000000L);
 }
 
-int main(void) {
+int run_case(int ignore_term) {
     struct sigaction sa;
     sa.sa_handler = on_alarm;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0; // Deliberately omit SA_RESTART so waitpid/nanosleep receive EINTR.
     if (sigaction(SIGALRM, &sa, NULL) != 0) return 2;
 
+    sigset_t term_mask, old_mask;
+    sigemptyset(&term_mask);
+    sigaddset(&term_mask, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &term_mask, &old_mask) != 0) return 2;
+
     int fds[2];
     int ready[2];
     int done[2];
-    if (pipe(fds) != 0 || pipe(ready) != 0 || pipe(done) != 0) return 2;
+    if (pipe(fds) != 0 || pipe(ready) != 0 || pipe(done) != 0) {
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        return 2;
+    }
 
     pid_t pid = fork();
-    if (pid < 0) return 2;
+    if (pid < 0) {
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        return 2;
+    }
     if (pid == 0) {
         close(fds[1]);
         close(ready[0]);
         close(done[0]);
+        g_child_term = 0;
         struct sigaction csa;
-        csa.sa_handler = child_term;
+        csa.sa_handler = ignore_term ? SIG_IGN : child_term;
         sigemptyset(&csa.sa_mask);
         csa.sa_flags = 0;
         if (sigaction(SIGTERM, &csa, NULL) != 0) _exit(2);
         char r = 'R';
         if (write(ready[1], &r, 1) != 1) _exit(3);
         close(ready[1]);
-        // Wait for SIGTERM, then simulate 1.2 s of graceful shutdown work.
-        while (!g_child_term) pause();
+        if (ignore_term) {
+            sigset_t wait_mask = old_mask;
+            sigdelset(&wait_mask, SIGTERM);
+            for (;;) sigsuspend(&wait_mask);
+        }
+        // Wait atomically with SIGTERM blocked until checked so it cannot be lost.
+        sigset_t wait_mask = old_mask;
+        sigdelset(&wait_mask, SIGTERM);
+        while (!g_child_term) sigsuspend(&wait_mask);
         struct timespec rem = {.tv_sec = 1, .tv_nsec = 200000000};
         while (nanosleep(&rem, &rem) < 0 && errno == EINTR) {}
         char ok = 'K';
@@ -75,6 +94,7 @@ int main(void) {
         close(done[1]);
         _exit(0);
     }
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
     close(fds[0]);
     close(ready[1]);
     close(done[1]);
@@ -87,6 +107,7 @@ int main(void) {
         return 2;
     }
 
+    g_alarms = 0;
     struct itimerval it;
     it.it_interval.tv_sec = 0;
     it.it_interval.tv_usec = 20000; // 20 ms -> cuts 30 unretried 100 ms sleeps to ~0.6 s.
@@ -113,6 +134,19 @@ int main(void) {
         fprintf(stderr, "FAIL: child %d was not reaped\n", (int)pid);
         return 1;
     }
+    if (ignore_term) {
+        if (dn == 1 && db == 'K') {
+            fprintf(stderr, "FAIL: ignored child unexpectedly exited gracefully\n");
+            return 1;
+        }
+        if (ms < 2800 || ms > 4500) {
+            fprintf(stderr, "FAIL: unexpected escalation elapsed %ld ms (alarms=%d)\n",
+                    ms, (int)g_alarms);
+            return 1;
+        }
+        printf("stop_worker_escalate_ok ms=%ld alarms=%d\n", ms, (int)g_alarms);
+        return 0;
+    }
     if (dn != 1 || db != 'K') {
         fprintf(stderr, "FAIL: stop_worker killed child before graceful exit (%ld ms, alarms=%d)\n",
                 ms, (int)g_alarms);
@@ -123,6 +157,12 @@ int main(void) {
         return 1;
     }
     printf("stop_worker_grace_ok ms=%ld alarms=%d\n", ms, (int)g_alarms);
+    return 0;
+}
+
+int main(void) {
+    if (run_case(0) != 0) return 1;
+    if (run_case(1) != 0) return 1;
     return 0;
 }
 """

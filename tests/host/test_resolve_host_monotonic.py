@@ -22,6 +22,12 @@ def extract_resolve_host(source: str) -> str:
 
 HARNESS = """// SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
+#if canImport(Glibc)
+import Glibc
+private let streamSockType = Int32(SOCK_STREAM.rawValue)
+#else
+private let streamSockType = SOCK_STREAM
+#endif
 
 struct FakeDate {
     static var nowSeconds: Double = 1_700_000_000.0
@@ -133,6 +139,7 @@ class ResolveHostMonotonicTest(unittest.TestCase):
         adapted = (
             method.replace("Date()", "FakeDate()")
             .replace("DispatchTime.now()", "FakeDispatchTime.now()")
+            .replace("hints.ai_socktype = SOCK_STREAM", "hints.ai_socktype = streamSockType")
             .replace("getaddrinfo(", "fakeGetAddrInfo(")
             .replace("freeaddrinfo(", "fakeFreeAddrInfo(")
         )

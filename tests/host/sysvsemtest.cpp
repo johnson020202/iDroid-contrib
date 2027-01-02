@@ -20,6 +20,7 @@
 
 namespace idroid {
 static proc::Cred g_cred{1000, 1000, 1000, 1000, 1000, 1000};
+static thread_local proc::Cred* t_cred = nullptr;
 static int32_t g_pid = 100;
 static bool g_proc_ending = false;
 static bool g_thread_ending = false;
@@ -32,7 +33,7 @@ ThreadHost* current_thread() { return nullptr; }
 bool guest_signal_has_pending(ThreadHost*) { return g_sig_pending.load(std::memory_order_relaxed); }
 
 namespace proc {
-Cred& cred() { return g_cred; }
+Cred& cred() { return t_cred ? *t_cred : g_cred; }
 int32_t self_pid() { return g_pid; }
 bool ending() { return g_proc_ending; }
 }  // namespace proc
@@ -425,12 +426,67 @@ void test_blocking_preserves_entry_cred() {
   check(!sv::control(id, 0, Remove, 0).err, "remove blocking credential test set");
 }
 
+void test_get_and_control_snapshot_before_lock() {
+  reset_identity(1000, 3000, 521);
+  auto r = sv::get(0x2007, 1, kCreate | 0660);
+  check(!r.err, "create 0660 set for pre-lock snapshot test");
+  int id = static_cast<int>(r.v0);
+
+  auto verify_no_lock_stall = [&](const char* label, auto call_fn) {
+    proc::Cred spinner{2000, 2000, 2000, 2000, 2000, 2000, false, 1, {3000}, 1};
+    std::atomic<bool> started{false};
+    std::atomic<bool> done{false};
+    std::atomic<int> call_err{-1};
+    std::thread reader([&] {
+      t_cred = &spinner;
+      started.store(true, std::memory_order_release);
+      call_err.store(call_fn(), std::memory_order_release);
+      done.store(true, std::memory_order_release);
+      t_cred = nullptr;
+    });
+    while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    // Owner call must complete immediately without waiting for spinner's groups_seq.
+    proc::Cred owner{1000, 1000, 1000, 3000, 3000, 3000};
+    std::atomic<bool> owner_done{false};
+    std::atomic<int> owner_err{-1};
+    std::thread other([&] {
+      t_cred = &owner;
+      Info st{};
+      owner_err.store(sv::control(id, 0, Stat, reinterpret_cast<uint64_t>(&st)).err,
+                      std::memory_order_release);
+      owner_done.store(true, std::memory_order_release);
+      t_cred = nullptr;
+    });
+    for (int i = 0; i < 100 && !owner_done.load(std::memory_order_acquire); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const bool unblocked = owner_done.load(std::memory_order_acquire);
+    check(unblocked && owner_err.load(std::memory_order_acquire) == 0, label);
+
+    __atomic_store_n(&spinner.groups_seq, 2, __ATOMIC_RELEASE);
+    other.join();
+    reader.join();
+    check(done.load(std::memory_order_acquire) && call_err.load(std::memory_order_acquire) == 0,
+          "spinning reader completes once groups_seq turns even");
+  };
+
+  verify_no_lock_stall("sysv_sem::get does not hold table lock during groups_seq spin",
+                       [&] { return sv::get(0x2007, 1, 0400).err; });
+  verify_no_lock_stall("sysv_sem::control does not hold table lock during groups_seq spin",
+                       [&] { return sv::control(id, 0, GetVal, 0).err; });
+
+  reset_identity(1000, 3000, 521);
+  check(!sv::control(id, 0, Remove, 0).err, "remove pre-lock snapshot test set");
+}
+
 int main() {
   shm::init();
   sv::init();
   test_get_and_permissions();
   test_supplementary_group_permissions();
   test_blocking_preserves_entry_cred();
+  test_get_and_control_snapshot_before_lock();
   test_control_and_faults();
   test_operate_atomicity_and_undo();
   test_blocking_waiters();

@@ -114,6 +114,18 @@ bool permitted(const Info& i, const proc::Cred& c, int mask) {
   return ((i.mode >> shift) & mask) == mask;
 }
 
+proc::Cred snapshot_cred(const proc::Cred& live) {
+  proc::Cred snap{};
+  uint32_t list[16];
+  const uint32_t n = proc::group_list(live, list);
+  snap.euid = __atomic_load_n(&live.euid, __ATOMIC_RELAXED);
+  snap.egid = list[0];
+  snap.ngroups = n > 1 ? n - 1 : 0;
+  for (uint32_t i = 1; i < n; ++i) snap.groups[i - 1] = list[i];
+  snap.groups_seq = 0;
+  return snap;
+}
+
 bool backing_path(int slot, uint16_t seq, char* out, size_t cap) {
   int n = snprintf(out, cap, "%s/sysv-shm-%d-%u", path::shm_dir(), slot, static_cast<unsigned>(seq));
   return n > 0 && static_cast<size_t>(n) < cap;
@@ -194,7 +206,7 @@ void release(int32_t pid) {
 }
 
 Sys get(int32_t key, uint64_t size, int flags) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = snapshot_cred(proc::cred());
   const int32_t pid = proc::self_pid();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
@@ -261,7 +273,7 @@ Sys get(int32_t key, uint64_t size, int flags) {
 }
 
 Sys attach(int id, uint64_t shmaddr, int flags) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = snapshot_cred(proc::cred());
   const int32_t pid = proc::self_pid();
   const bool rdonly = (flags & kShmRdonly) != 0;
   const bool rnd = (flags & kShmRnd) != 0;
@@ -373,7 +385,7 @@ Sys detach(uint64_t addr) {
 }
 
 Sys control(int id, int command, uint64_t arg) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = snapshot_cred(proc::cred());
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
   Seg* s = lookup_active(id);

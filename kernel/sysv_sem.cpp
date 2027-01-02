@@ -145,7 +145,7 @@ void release(int32_t pid) {
 }
 
 Sys get(int32_t key, int count, int flags) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = snapshot_cred(proc::cred());
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
   SemSet* empty = nullptr;
@@ -179,7 +179,7 @@ Sys get(int32_t key, int count, int flags) {
 }
 
 Sys control(int id, int index, int command, uint64_t arg) {
-  const proc::Cred& cred = proc::cred();
+  const proc::Cred cred = snapshot_cred(proc::cred());
   const int32_t pid = proc::self_pid();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);

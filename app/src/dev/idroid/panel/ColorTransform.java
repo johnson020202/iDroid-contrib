@@ -25,9 +25,16 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass;
  * Only this app's layer changes; the transform goes when the layer does.
  */
 final class ColorTransform {
+    interface Applier {
+        boolean apply(SurfaceControl sc, float[] columns, boolean neutral) throws Throwable;
+    }
+
     private static final String TAG = "iDroidColor";
     private static final float[] NO_TRANSLATION = {0, 0, 0};
+    private static final float[] IDENTITY_COLUMNS =
+            ColorTransformState.toColumns(ColorTransformState.IDENTITY);
 
+    private final Applier applier;
     private final ColorTransformState state = new ColorTransformState();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SurfaceView target;
@@ -36,6 +43,14 @@ final class ColorTransform {
     private Runnable idleTask;
     private long scheduledToken;
     private boolean failed;
+
+    ColorTransform() {
+        this(ColorTransform::applyLayer);
+    }
+
+    ColorTransform(Applier applier) {
+        this.applier = applier;
+    }
 
     synchronized void set(float[] m) {
         execute(state.setTarget(m));
@@ -50,8 +65,20 @@ final class ColorTransform {
     synchronized void target(SurfaceView view) {
         boolean changed = target != view;
         if (changed) {
+            SurfaceControl prevControl = appliedControl;
+            boolean needReset = state.isAppliedNonNeutral() && !failed && prevControl != null;
             appliedControl = null;
             appliedColumns = null;
+            if (needReset && Build.VERSION.SDK_INT >= 29 && prevControl.isValid()) {
+                SurfaceControl nextControl = view != null ? view.getSurfaceControl() : null;
+                if (prevControl != nextControl) {
+                    try {
+                        applier.apply(prevControl, IDENTITY_COLUMNS, true);
+                    } catch (Throwable e) {
+                        Log.w(TAG, "the previous layer's colour transform cannot be reset", e);
+                    }
+                }
+            }
         }
         target = view;
         execute(state.onTargetViewChanged(view != null, changed));
@@ -145,6 +172,20 @@ final class ColorTransform {
         SurfaceControl sc = target.getSurfaceControl();
         if (sc == null || !sc.isValid()) return false;
         if (sc == appliedControl && Arrays.equals(columns, appliedColumns)) return true;
+        try {
+            if (!applier.apply(sc, columns, neutral)) return false;
+            appliedControl = sc;
+            appliedColumns = columns;
+            return true;
+        } catch (Throwable e) {
+            failed = true;
+            Log.w(TAG, "the layer's colour transform cannot be set", e);
+            return false;
+        }
+    }
+
+    private static boolean applyLayer(SurfaceControl sc, float[] columns, boolean neutral) throws Throwable {
+        if (Build.VERSION.SDK_INT < 29 || sc == null || !sc.isValid()) return false;
         try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
             HiddenApiBypass.invoke(SurfaceControl.Transaction.class, t, "setColorTransform", sc, columns,
                     NO_TRANSLATION);
@@ -156,13 +197,7 @@ final class ColorTransform {
             HiddenApiBypass.invoke(SurfaceControl.Transaction.class, t, "setCornerRadius", sc,
                     neutral ? 0f : 1f);
             t.apply();
-            appliedControl = sc;
-            appliedColumns = columns;
             return true;
-        } catch (Throwable e) {
-            failed = true;
-            Log.w(TAG, "the layer's colour transform cannot be set", e);
-            return false;
         }
     }
 }
